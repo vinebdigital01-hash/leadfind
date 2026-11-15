@@ -1,0 +1,89 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "User Account & Plan",
+      "description": "Authenticated user account, 3 free search counter, and active subscription status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "freeSearchesUsed": { "type": "integer", "description": "Number of free searches consumed (0 to 3)." },
+        "plan": { "type": "string", "enum": ["free", "weekly_99", "monthly_199"] },
+        "planExpiresAt": { "type": "string", "maxLength": 50 },
+        "lastPaymentRef": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "displayName", "freeSearchesUsed", "plan", "createdAt", "updatedAt"]
+    },
+    "AgencySettings": {
+      "title": "Agency & Outreach Integrations",
+      "description": "User agency pitch branding and Resend/WhatsApp/Webhook integration credentials.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "agencyName": { "type": "string", "maxLength": 160 },
+        "senderName": { "type": "string", "maxLength": 120 },
+        "offerSummary": { "type": "string", "maxLength": 300 },
+        "portfolioUrl": { "type": "string", "maxLength": 300 },
+        "emailProvider": { "type": "string", "enum": ["mailto", "resend", "custom_webhook"] },
+        "resendApiKey": { "type": "string", "maxLength": 200 },
+        "resendFromEmail": { "type": "string", "maxLength": 200 },
+        "resendReplyTo": { "type": "string", "maxLength": 200 },
+        "emailWebhookUrl": { "type": "string", "maxLength": 400 },
+        "emailWebhookToken": { "type": "string", "maxLength": 300 },
+        "whatsappProvider": { "type": "string", "enum": ["wa_link", "meta_cloud", "custom_webhook"] },
+        "whatsappPhoneNumberId": { "type": "string", "maxLength": 100 },
+        "whatsappAccessToken": { "type": "string", "maxLength": 400 },
+        "whatsappWebhookUrl": { "type": "string", "maxLength": 400 },
+        "whatsappWebhookToken": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["ownerUid", "agencyName", "senderName", "offerSummary", "emailProvider", "whatsappProvider", "updatedAt"]
+    },
+    "SavedLead": {
+      "title": "Saved Prospect & CRM Tracker",
+      "description": "Shortlisted or tracked business prospect with CRM status, notes, GMB audit, and social metadata.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 120 },
+        "formattedAddress": { "type": "string", "maxLength": 300 },
+        "shortAddress": { "type": "string", "maxLength": 300 },
+        "websiteUri": { "type": "string", "maxLength": 500 },
+        "nationalPhone": { "type": "string", "maxLength": 60 },
+        "internationalPhone": { "type": "string", "maxLength": 60 },
+        "googleMapsUri": { "type": "string", "maxLength": 500 },
+        "discoveredEmail": { "type": "string", "maxLength": 200 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "discoverySource": { "type": "string", "maxLength": 60 },
+        "outreachCount": { "type": "integer" },
+        "lastContactedAt": { "type": "string", "maxLength": 50 },
+        "convertedAt": { "type": "string", "maxLength": 50 },
+        "interactions": { "type": "array", "description": "Chronological outreach and lifecycle interactions." },
+        "status": { "type": "string", "enum": ["new", "shortlisted", "pitched", "replied", "booked"] },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["ownerUid", "id", "name", "status", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Authenticated user quota and subscription record."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AgencySettings" },
+      "description": "User agency profile and Resend/WhatsApp integration settings."
+    },
+    "/users/{userId}/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/SavedLead" },
+      "description": "User saved prospect CRM status and enrichment notes."
+    }
+  }
+}

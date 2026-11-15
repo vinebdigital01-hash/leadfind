@@ -1,0 +1,6 @@
+{
+  "name": "LeadFind by Vine B Digital",
+  "description": "Local business presence auditor, gap finder, and agency outreach platform powered by Google Maps Platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

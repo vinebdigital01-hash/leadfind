@@ -1,0 +1,2576 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  APILoadingStatus,
+  APIProvider,
+  useApiLoadingStatus,
+  useMapsLibrary,
+} from '@vis.gl/react-google-maps';
+import {
+  BarChart3,
+  Bell,
+  BellOff,
+  Bookmark,
+  Clock,
+  Compass,
+  Download,
+  FileSpreadsheet,
+  Flame,
+  Home,
+  Lock,
+  LogOut,
+  Menu,
+  MessageSquareText,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { AgencySettingsModal } from './components/AgencySettingsModal';
+import { AuthModal } from './components/AuthModal';
+import { ConversionReportView } from './components/ConversionReportView';
+import { HomePage } from './components/HomePage';
+import { LeadDetailDrawer } from './components/LeadDetailDrawer';
+import { LeadMapPanel } from './components/LeadMapPanel';
+import { LeadTable, SortField } from './components/LeadTable';
+import { SelectedLocation } from './components/LocationAutocomplete';
+import { PitchTemplatesView } from './components/PitchTemplatesView';
+import { PricingModal } from './components/PricingModal';
+import { ResetCountdownTimer } from './components/ResetCountdownTimer';
+import { SearchFilterBar } from './components/SearchFilterBar';
+import { useAuthAndAccount } from './hooks/useAuthAndAccount';
+import {
+  AuditFiltersState,
+  BusinessLead,
+  LeadInteraction,
+  LeadInteractionType,
+  LeadNotesState,
+  LeadStatus,
+  SearchFiltersState,
+  SearchPreset,
+} from './types/lead';
+import {
+  applyAuditFilters,
+  auditPlaceToLead,
+  calculateLeadScore,
+  countActiveAuditFilters,
+  DEFAULT_AUDIT_FILTERS,
+  DEFAULT_SEARCH_FILTERS,
+  enrichLeadWebsiteSocials,
+  exportLeadsToCsv,
+  isQuotaError,
+  mergeMultiEngineLeads,
+  SEARCH_PRESETS,
+  searchMultiEngineBusinesses,
+} from './utils/leadAudit';
+import {
+  getBrowserNotificationPermission,
+  playHotLeadChime,
+  requestBrowserNotificationPermission,
+  sendHotLeadBrowserNotification,
+} from './utils/hotLeadAlert';
+
+const GOOGLE_MAPS_API_KEY =
+  (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) ?? '';
+
+const DEFAULT_CENTER: google.maps.LatLngLiteral = {
+  lat: 30.2672,
+  lng: -97.7431,
+};
+
+type WorkspaceView = 'discover' | 'shortlist' | 'conversions' | 'playbook';
+
+const PLACE_FIELDS = [
+  'id',
+  'displayName',
+  'formattedAddress',
+  'shortFormattedAddress',
+  'location',
+  'businessStatus',
+  'primaryType',
+  'primaryTypeDisplayName',
+  'types',
+  'googleMapsURI',
+  'websiteURI',
+  'nationalPhoneNumber',
+  'internationalPhoneNumber',
+  'rating',
+  'userRatingCount',
+  'regularOpeningHours',
+  'photos',
+];
+
+const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => {
+  const {
+    user,
+    authReady,
+    authError,
+    account,
+    accountLoading,
+    hasUnlimitedPlan,
+    freeSearchesRemaining,
+    freeDailyLimit,
+    nextResetAt,
+    isAdmin,
+    paymentInfo,
+    agencyProfile,
+    savedLeadsMap,
+    setSavedLeadsMap,
+    notesMap,
+    setNotesMap,
+    signInWithGoogle,
+    signOutUser,
+    tryConsumeSearch,
+    refreshPaymentStatus,
+    submitUtrForVerification,
+    fetchAdminPayments,
+    adminApproveUtr,
+    adminRejectUtr,
+    adminRevokePaidPlan,
+    adminResetExhaustedLimits,
+    saveAgencySettings,
+    persistLeadRecord,
+    deleteSavedLead,
+  } = useAuthAndAccount();
+
+  const placesLib = useMapsLibrary('places');
+  const apiStatus = useApiLoadingStatus();
+
+  const [activeView, setActiveView] = useState<WorkspaceView>('discover');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobilePane, setMobilePane] = useState<'list' | 'map'>('list');
+
+  const [categoryQuery, setCategoryQuery] = useState('dental clinic');
+  const [selectedIncludedType, setSelectedIncludedType] = useState<
+    string | undefined
+  >('dentist');
+  const [locationText, setLocationText] = useState('Austin, TX');
+  const [selectedLocation, setSelectedLocation] =
+    useState<SelectedLocation | null>({
+      label: 'Austin, TX',
+      lat: DEFAULT_CENTER.lat,
+      lng: DEFAULT_CENTER.lng,
+    });
+
+  const [searchFilters, setSearchFilters] = useState<SearchFiltersState>(
+    DEFAULT_SEARCH_FILTERS
+  );
+  const [auditFilters, setAuditFilters] = useState<AuditFiltersState>(
+    DEFAULT_AUDIT_FILTERS
+  );
+
+  const [mapCenter, setMapCenter] =
+    useState<google.maps.LatLngLiteral>(DEFAULT_CENTER);
+  const [mapZoom, setMapZoom] = useState<number>(12);
+  const [fitBoundsTrigger, setFitBoundsTrigger] = useState(0);
+
+  const [leads, setLeads] = useState<BusinessLead[]>([]);
+
+  const [sortField, setSortField] = useState<SortField>('rating');
+  const [sortAsc, setSortAsc] = useState<boolean>(false);
+  const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
+  const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
+  const [drawerLeadId, setDrawerLeadId] = useState<string | null>(null);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<
+    'identity' | 'email' | 'whatsapp'
+  >('identity');
+  const [pricingModalOpen, setPricingModalOpen] = useState(false);
+  const [pricingInitialTab, setPricingInitialTab] = useState<'plans' | 'admin'>('plans');
+  const [upgradeReason, setUpgradeReason] = useState<string | null>(null);
+
+  const [isScanning, setIsScanning] = useState(false);
+  const [isEnrichingSocials, setIsEnrichingSocials] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [noGmbNotice, setNoGmbNotice] = useState<string | null>(null);
+
+  const hasActiveSessionResults = hasSearched && leads.length > 0;
+  const hasDiscoveryAccess =
+    hasUnlimitedPlan || freeSearchesRemaining > 0 || hasActiveSessionResults;
+  const canUseFilters = hasDiscoveryAccess;
+
+  const [showHomePage, setShowHomePage] = useState<boolean>(true);
+  const enterWorkspaceOnAuthRef = useRef<boolean>(false);
+
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [pendingQueryLabel, setPendingQueryLabel] = useState<string | null>(null);
+  const pendingUpgradeReasonRef = useRef<string | null>(null);
+  const searchRunSeqRef = useRef(0);
+  const pendingSearchRef = useRef<{
+    query: string;
+    locationLabel?: string;
+    includedType?: string;
+    bounds?: google.maps.LatLngBoundsLiteral;
+    append?: boolean;
+    centerBias?: google.maps.LatLngLiteral;
+    filtersOverride?: SearchFiltersState;
+  } | null>(null);
+
+  const [soundAlertEnabled, setSoundAlertEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('leadatlas_hot_sound_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [browserNotifyEnabled, setBrowserNotifyEnabled] = useState<boolean>(() => {
+    try {
+      return (
+        localStorage.getItem('leadatlas_hot_notify_v1') === 'true' &&
+        getBrowserNotificationPermission() === 'granted'
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [hotLeadBanner, setHotLeadBanner] = useState<{
+    count: number;
+    topLead: BusinessLead;
+    topScore: number;
+  } | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('leadatlas_hot_sound_v1', String(soundAlertEnabled));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [soundAlertEnabled]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('leadatlas_hot_notify_v1', String(browserNotifyEnabled));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [browserNotifyEnabled]);
+
+  const handleToggleBrowserNotify = async () => {
+    if (browserNotifyEnabled) {
+      setBrowserNotifyEnabled(false);
+      return;
+    }
+    const perm = await requestBrowserNotificationPermission();
+    if (perm === 'granted') {
+      setBrowserNotifyEnabled(true);
+    } else if (perm === 'denied') {
+      setScanError(
+        'Browser notifications are blocked in site settings. Audible hot-lead chime remains available.'
+      );
+    }
+  };
+
+  const runPlaceSearch = useCallback(
+    async (options: {
+      query: string;
+      locationLabel?: string;
+      includedType?: string;
+      bounds?: google.maps.LatLngBoundsLiteral;
+      append?: boolean;
+      centerBias?: google.maps.LatLngLiteral;
+      filtersOverride?: SearchFiltersState;
+    }) => {
+      if (!placesLib) return;
+
+      if (!user) {
+        pendingSearchRef.current = options;
+        const label = options.locationLabel?.trim()
+          ? `${options.query.trim() || 'businesses'} in ${options.locationLabel.trim()}`
+          : options.query.trim() || 'visible map area';
+        setPendingQueryLabel(label);
+        setAuthModalOpen(true);
+        return;
+      }
+
+      if (!account) {
+        pendingSearchRef.current = options;
+        return;
+      }
+
+      if (!hasUnlimitedPlan && freeSearchesRemaining <= 0) {
+        setUpgradeReason(
+          "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan to continue scanning immediately."
+        );
+        setPricingInitialTab('plans');
+        setPricingModalOpen(true);
+        return;
+      }
+
+      const authResult = await tryConsumeSearch();
+      if (!authResult.allowed) {
+        if (authResult.dailyLimitReached) {
+          setUpgradeReason(
+            authResult.error ||
+              "Today's 3 free searches are used. Resets at 12:00 AM, or upgrade to continue right now."
+          );
+          setPricingInitialTab('plans');
+          setPricingModalOpen(true);
+          return;
+        }
+        setScanError(
+          authResult.error ||
+            'Search temporarily paused due to high scan activity. Please try again in a few minutes.'
+        );
+        return;
+      }
+
+      const activeSearch = options.filtersOverride ?? searchFilters;
+      const trimmedQuery = options.query.trim() || 'local business';
+      const fullQuery =
+        !options.bounds && options.locationLabel?.trim()
+          ? `${trimmedQuery} in ${options.locationLabel.trim()}`
+          : trimmedQuery;
+
+      setIsScanning(true);
+      setScanError(null);
+      setNoGmbNotice(null);
+      setHasSearched(true);
+
+      try {
+        const request: google.maps.places.SearchByTextRequest = {
+          textQuery: fullQuery,
+          fields: PLACE_FIELDS,
+          maxResultCount: 10,
+          language: 'en-US',
+          rankPreference: activeSearch.rankPreference,
+          internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+        };
+
+        if (options.includedType) {
+          request.includedType = options.includedType;
+          if (activeSearch.strictCategory) {
+            request.useStrictTypeFiltering = true;
+          }
+        }
+
+        if (activeSearch.openNow) {
+          request.isOpenNow = true;
+        }
+        if (activeSearch.minRating !== null) {
+          request.minRating = activeSearch.minRating;
+        }
+        if (activeSearch.priceLevels.length > 0) {
+          request.priceLevels = activeSearch.priceLevels;
+        }
+        if (activeSearch.includeServiceArea) {
+          request.pureServiceAreaBusinessesIncluded = true;
+        }
+
+        if (options.bounds) {
+          request.locationRestriction = options.bounds;
+        } else if (options.centerBias) {
+          request.locationBias = {
+            center: options.centerBias,
+            radius: activeSearch.radiusMeters,
+          };
+        }
+
+        const biasCenter = options.centerBias
+          ? options.centerBias
+          : options.bounds
+            ? {
+                lat: (options.bounds.north + options.bounds.south) / 2,
+                lng: (options.bounds.east + options.bounds.west) / 2,
+              }
+            : mapCenter;
+
+        const googlePromise = placesLib.Place.searchByText(request);
+        const multiPromise = activeSearch.includeMultiSearchEngines
+          ? searchMultiEngineBusinesses({
+              uid: user?.uid,
+              searchToken: authResult.searchToken,
+              query: trimmedQuery,
+              locationLabel: options.locationLabel || locationText,
+              lat: biasCenter.lat,
+              lng: biasCenter.lng,
+            })
+          : Promise.resolve<BusinessLead[]>([]);
+
+        const [googleSettled, multiSettled] = await Promise.allSettled([
+          googlePromise,
+          multiPromise,
+        ]);
+
+        if (googleSettled.status === 'rejected' && isQuotaError(googleSettled.reason)) {
+          throw googleSettled.reason;
+        }
+
+        const googlePlaces =
+          googleSettled.status === 'fulfilled'
+            ? googleSettled.value.places ?? []
+            : [];
+        const audited = googlePlaces
+          .map(auditPlaceToLead)
+          .filter((item): item is BusinessLead => item !== null)
+          .slice(0, 10);
+
+        const multiLeads =
+          multiSettled.status === 'fulfilled' ? multiSettled.value : [];
+
+        const combinedLeads = mergeMultiEngineLeads(audited, multiLeads);
+
+        if (combinedLeads.length === 0) {
+          setHotLeadBanner(null);
+          setNoGmbNotice(
+            `No listings matched "${fullQuery}" across Google Maps, Bing Maps, or Web Search. If you searched for a specific business, it likely does not have a Google Business Profile yet, making it a prime prospect to pitch GMB Creation & Verification.`
+          );
+        } else {
+          if (audited.length === 0 && multiLeads.length > 0) {
+            setNoGmbNotice(
+              `No Google Business Profile matched "${fullQuery}", but ${multiLeads.length} business${multiLeads.length === 1 ? '' : 'es'} surfaced via Bing Maps & Web Search: prime targets to pitch GMB Creation.`
+            );
+          }
+
+          const hotLeads = combinedLeads
+            .map((lead) => ({ lead, score: calculateLeadScore(lead).score }))
+            .filter((item) => item.score > 80)
+            .sort((a, b) => b.score - a.score);
+
+          if (hotLeads.length > 0) {
+            setHotLeadBanner({
+              count: hotLeads.length,
+              topLead: hotLeads[0].lead,
+              topScore: hotLeads[0].score,
+            });
+            if (soundAlertEnabled) {
+              playHotLeadChime();
+            }
+            if (browserNotifyEnabled) {
+              sendHotLeadBrowserNotification(hotLeads.map((h) => h.lead));
+            }
+          } else {
+            setHotLeadBanner(null);
+          }
+        }
+
+        const preparedLeads = combinedLeads.map((item) =>
+          item.socialEnrichment?.status === 'done'
+            ? item
+            : {
+                ...item,
+                socialEnrichment: {
+                  ...(item.socialEnrichment ?? {
+                    email: null,
+                    emails: [],
+                    socials: {
+                      instagram: null,
+                      facebook: null,
+                      linkedin: null,
+                      youtube: null,
+                      x: null,
+                    },
+                  }),
+                  status: 'loading' as const,
+                },
+              }
+        );
+
+        const shouldAppend = options.append ?? activeSearch.appendResults;
+
+        if (shouldAppend) {
+          setLeads((prev) => {
+            const byId: Record<string, BusinessLead> = {};
+            prev.forEach((p) => {
+              byId[p.id] = p;
+            });
+            preparedLeads.forEach((p) => {
+              byId[p.id] = p;
+            });
+            return Object.values(byId);
+          });
+        } else {
+          setLeads(preparedLeads);
+          setCheckedIds({});
+          setSelectedLeadId(preparedLeads[0]?.id ?? null);
+          if (preparedLeads.length > 0) {
+            setFitBoundsTrigger((c) => c + 1);
+          }
+        }
+
+        // Automatically discover emails, owner info & LinkedIn for active search scans
+        const targetsToEnrich = preparedLeads.filter(
+          (item) => item.socialEnrichment?.status === 'loading'
+        );
+        if (targetsToEnrich.length > 0) {
+          const runSeq = ++searchRunSeqRef.current;
+          void (async () => {
+            setIsEnrichingSocials(true);
+            try {
+              const batchSize = 3;
+              for (let i = 0; i < targetsToEnrich.length; i += batchSize) {
+                if (searchRunSeqRef.current !== runSeq) break;
+                const batch = targetsToEnrich.slice(i, i + batchSize);
+                await Promise.all(
+                  batch.map(async (lead) => {
+                    const enrichment = await enrichLeadWebsiteSocials({
+                      uid: user?.uid,
+                      websiteUri: lead.websiteUri,
+                      businessName: lead.name,
+                      category: lead.category,
+                      address: lead.formattedAddress,
+                    });
+                    if (searchRunSeqRef.current !== runSeq) return;
+                    const bestEmail =
+                      enrichment.ownerEmail ||
+                      enrichment.email ||
+                      enrichment.emails[0] ||
+                      null;
+                    setLeads((prev) =>
+                      prev.map((l) =>
+                        l.id === lead.id ? { ...l, socialEnrichment: enrichment } : l
+                      )
+                    );
+                    if (bestEmail || enrichment.ownerName) {
+                      setNotesMap((prev) => ({
+                        ...prev,
+                        [lead.id]: {
+                          ...prev[lead.id],
+                          status: prev[lead.id]?.status ?? 'new',
+                          notes: prev[lead.id]?.notes ?? '',
+                          ownerName: enrichment.ownerName || prev[lead.id]?.ownerName,
+                          ownerEmail:
+                            enrichment.ownerEmail || prev[lead.id]?.ownerEmail,
+                          customEmail:
+                            prev[lead.id]?.customEmail || bestEmail || undefined,
+                          updatedAt: new Date().toISOString(),
+                        },
+                      }));
+                    }
+                  })
+                );
+              }
+            } finally {
+              if (searchRunSeqRef.current === runSeq) {
+                setIsEnrichingSocials(false);
+              }
+            }
+          })();
+        }
+      } catch (err) {
+        if (isQuotaError(err)) {
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+          setScanError(
+            'Google Maps Platform request limit reached. Please try again later.'
+          );
+        } else {
+          setScanError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to retrieve business listings. Please adjust your query or filters.'
+          );
+        }
+      } finally {
+        setIsScanning(false);
+      }
+    },
+    [
+      placesLib,
+      searchFilters,
+      user,
+      account,
+      hasUnlimitedPlan,
+      freeSearchesRemaining,
+      tryConsumeSearch,
+      soundAlertEnabled,
+      browserNotifyEnabled,
+      locationText,
+      mapCenter,
+    ]
+  );
+
+  const requirePaidPlan = useCallback(
+    (reason: string): boolean => {
+      if (hasUnlimitedPlan) return true;
+      if (!user) {
+        pendingUpgradeReasonRef.current = reason;
+        setPendingQueryLabel('paid agency integrations & export');
+        setAuthModalOpen(true);
+        return false;
+      }
+      setUpgradeReason(reason);
+      setPricingModalOpen(true);
+      return false;
+    },
+    [hasUnlimitedPlan, user]
+  );
+
+  // Resume pending search or paid upgrade prompt seamlessly right after Google Sign-In
+  useEffect(() => {
+    if (!user || !account) return;
+    if (pendingSearchRef.current) {
+      const pending = pendingSearchRef.current;
+      pendingSearchRef.current = null;
+      setPendingQueryLabel(null);
+      setAuthModalOpen(false);
+      void runPlaceSearch(pending);
+      return;
+    }
+    if (pendingUpgradeReasonRef.current) {
+      const reason = pendingUpgradeReasonRef.current;
+      pendingUpgradeReasonRef.current = null;
+      setPendingQueryLabel(null);
+      setAuthModalOpen(false);
+      if (!hasUnlimitedPlan) {
+        setUpgradeReason(reason);
+        setPricingModalOpen(true);
+      }
+    }
+  }, [user, account, hasUnlimitedPlan, runPlaceSearch]);
+
+  const handleSubmitSearch = () => {
+    setActiveView('discover');
+    void runPlaceSearch({
+      query: categoryQuery,
+      locationLabel: locationText,
+      includedType: selectedIncludedType,
+      centerBias: selectedLocation
+        ? { lat: selectedLocation.lat, lng: selectedLocation.lng }
+        : mapCenter,
+    });
+  };
+
+  const handlePresetClick = (preset: SearchPreset) => {
+    setCategoryQuery(preset.query);
+    setSelectedIncludedType(preset.includedType);
+    setActiveView('discover');
+    void runPlaceSearch({
+      query: preset.query,
+      locationLabel: locationText,
+      includedType: preset.includedType,
+      centerBias: selectedLocation
+        ? { lat: selectedLocation.lat, lng: selectedLocation.lng }
+        : mapCenter,
+    });
+  };
+
+  const handleLocationSelected = (loc: SelectedLocation) => {
+    setSelectedLocation(loc);
+    setMapCenter({ lat: loc.lat, lng: loc.lng });
+    setMapZoom(12);
+    void runPlaceSearch({
+      query: categoryQuery,
+      locationLabel: loc.label,
+      includedType: selectedIncludedType,
+      centerBias: { lat: loc.lat, lng: loc.lng },
+    });
+  };
+
+  const handleScanBounds = (bounds: google.maps.LatLngBoundsLiteral) => {
+    void runPlaceSearch({
+      query: categoryQuery,
+      includedType: selectedIncludedType,
+      bounds,
+      append: true,
+    });
+  };
+
+  const shortlistLeads = useMemo(
+    () => Object.values(savedLeadsMap),
+    [savedLeadsMap]
+  );
+
+  const activeSourceLeads =
+    activeView === 'shortlist' ? shortlistLeads : leads;
+
+  const handleScanLeadSocials = useCallback(
+    async (lead: BusinessLead) => {
+      if (!hasDiscoveryAccess) {
+        requirePaidPlan(
+          "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month)."
+        );
+        return;
+      }
+      setLeads((prev) =>
+        prev.map((l) =>
+          l.id === lead.id
+            ? {
+                ...l,
+                socialEnrichment: {
+                  ...(l.socialEnrichment ?? {
+                    email: null,
+                    emails: [],
+                    socials: {
+                      instagram: null,
+                      facebook: null,
+                      linkedin: null,
+                      youtube: null,
+                      x: null,
+                    },
+                  }),
+                  status: 'loading',
+                },
+              }
+            : l
+        )
+      );
+
+      const enrichment = await enrichLeadWebsiteSocials({
+        uid: user?.uid,
+        websiteUri: lead.websiteUri,
+        businessName: lead.name,
+        category: lead.category,
+        address: lead.formattedAddress,
+      });
+
+      const bestEmail =
+        enrichment.ownerEmail || enrichment.email || enrichment.emails[0] || null;
+      const updatedLead: BusinessLead = {
+        ...lead,
+        socialEnrichment: enrichment,
+      };
+
+      setLeads((prev) =>
+        prev.map((l) =>
+          l.id === lead.id ? { ...l, socialEnrichment: enrichment } : l
+        )
+      );
+
+      if (savedLeadsMap[lead.id]) {
+        setSavedLeadsMap((prev) => ({
+          ...prev,
+          [lead.id]: { ...prev[lead.id], socialEnrichment: enrichment },
+        }));
+        const tracker: LeadNotesState = notesMap[lead.id] ?? {
+          status: 'shortlisted',
+          notes: '',
+          updatedAt: new Date().toISOString(),
+        };
+        void persistLeadRecord(updatedLead, {
+          ...tracker,
+          ownerName: enrichment.ownerName || tracker.ownerName,
+          ownerEmail: enrichment.ownerEmail || tracker.ownerEmail,
+          customEmail: tracker.customEmail || bestEmail || undefined,
+        });
+      }
+
+      if (bestEmail || enrichment.ownerName) {
+        setNotesMap((prev) => ({
+          ...prev,
+          [lead.id]: {
+            ...prev[lead.id],
+            status: prev[lead.id]?.status ?? 'new',
+            notes: prev[lead.id]?.notes ?? '',
+            ownerName: enrichment.ownerName || prev[lead.id]?.ownerName,
+            ownerEmail: enrichment.ownerEmail || prev[lead.id]?.ownerEmail,
+            customEmail: prev[lead.id]?.customEmail || bestEmail || undefined,
+            updatedAt: new Date().toISOString(),
+          },
+        }));
+      }
+    },
+    [
+      user?.uid,
+      hasDiscoveryAccess,
+      requirePaidPlan,
+      savedLeadsMap,
+      notesMap,
+      persistLeadRecord,
+      setSavedLeadsMap,
+      setNotesMap,
+    ]
+  );
+
+  const crmStatusCounts = useMemo(() => {
+    const counts: Record<'all' | LeadStatus, number> = {
+      all: activeSourceLeads.length,
+      new: 0,
+      shortlisted: 0,
+      pitched: 0,
+      replied: 0,
+      booked: 0,
+    };
+    activeSourceLeads.forEach((lead) => {
+      const st: LeadStatus = notesMap[lead.id]?.status ?? 'new';
+      counts[st] += 1;
+    });
+    return counts;
+  }, [activeSourceLeads, notesMap]);
+
+  const filteredLeads = useMemo(() => {
+    const base = canUseFilters
+      ? applyAuditFilters(activeSourceLeads, auditFilters, notesMap)
+      : applyAuditFilters(
+          activeSourceLeads,
+          { ...DEFAULT_AUDIT_FILTERS, textFilter: auditFilters.textFilter },
+          notesMap
+        );
+
+    const effectiveSortField: SortField =
+      !canUseFilters && (sortField === 'score' || sortField === 'opportunity')
+        ? 'rating'
+        : sortField;
+
+    const sorted = [...base].sort((a, b) => {
+      let cmp = 0;
+      if (effectiveSortField === 'score') {
+        const scoreA = calculateLeadScore(a).score;
+        const scoreB = calculateLeadScore(b).score;
+        cmp = scoreA - scoreB;
+        if (cmp === 0) {
+          cmp = (a.rating ?? -1) - (b.rating ?? -1);
+        }
+        if (cmp === 0) {
+          cmp = a.userRatingCount - b.userRatingCount;
+        }
+      } else if (effectiveSortField === 'opportunity') {
+        const tierScore = (l: BusinessLead) =>
+          !l.hasWebsite ? 0 : l.gaps.length > 0 ? 1 : 2;
+        cmp = tierScore(a) - tierScore(b);
+        if (cmp === 0) cmp = b.gaps.length - a.gaps.length;
+      } else if (effectiveSortField === 'name') {
+        cmp = a.name.localeCompare(b.name);
+      } else if (effectiveSortField === 'rating') {
+        cmp = (a.rating ?? -1) - (b.rating ?? -1);
+      } else if (effectiveSortField === 'reviews') {
+        cmp = a.userRatingCount - b.userRatingCount;
+      }
+      return sortAsc ? cmp : -cmp;
+    });
+
+    return sorted;
+  }, [activeSourceLeads, auditFilters, notesMap, sortField, sortAsc, canUseFilters]);
+
+  const metrics = useMemo(() => {
+    const total = activeSourceLeads.length;
+    const noWebsite = activeSourceLeads.filter((l) => !l.hasWebsite).length;
+    const weakGmb = activeSourceLeads.filter(
+      (l) => l.gmbStatus !== 'optimized_gbp'
+    ).length;
+    const noWebsitePct = total > 0 ? Math.round((noWebsite / total) * 100) : 0;
+    return {
+      total,
+      noWebsite,
+      noWebsitePct,
+      weakGmb,
+      shortlisted: shortlistLeads.length,
+    };
+  }, [activeSourceLeads, shortlistLeads.length]);
+
+  const handleSort = (field: SortField) => {
+    if ((field === 'score' || field === 'opportunity') && !canUseFilters) {
+      requirePaidPlan(
+        "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month) to sort by Gap Score."
+      );
+      return;
+    }
+    if (sortField === field) {
+      setSortAsc((prev) => !prev);
+    } else {
+      setSortField(field);
+      setSortAsc(field === 'opportunity' || field === 'name');
+    }
+  };
+
+  const handleSelectSortPreset = (field: SortField) => {
+    if ((field === 'score' || field === 'opportunity') && !canUseFilters) {
+      requirePaidPlan(
+        "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month) to sort by Gap Score."
+      );
+      return;
+    }
+    setSortField(field);
+    setSortAsc(field === 'opportunity' || field === 'name');
+  };
+
+  const handleToggleCheck = (id: string) => {
+    setCheckedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleToggleCheckAll = () => {
+    const allSelected =
+      filteredLeads.length > 0 &&
+      filteredLeads.every((l) => Boolean(checkedIds[l.id]));
+    if (allSelected) {
+      const next = { ...checkedIds };
+      filteredLeads.forEach((l) => {
+        delete next[l.id];
+      });
+      setCheckedIds(next);
+    } else {
+      const next = { ...checkedIds };
+      filteredLeads.forEach((l) => {
+        next[l.id] = true;
+      });
+      setCheckedIds(next);
+    }
+  };
+
+  const handleToggleShortlist = (lead: BusinessLead) => {
+    if (
+      !requirePaidPlan(
+        'Saving leads & managing your Outreach Shortlist require a paid plan (₹99/week or ₹199/month).'
+      )
+    ) {
+      return;
+    }
+    const exists = Boolean(savedLeadsMap[lead.id]);
+    if (exists) {
+      setSavedLeadsMap((prev) => {
+        const next = { ...prev };
+        delete next[lead.id];
+        return next;
+      });
+      setNotesMap((prev) => ({
+        ...prev,
+        [lead.id]: {
+          status: 'new',
+          notes: prev[lead.id]?.notes ?? '',
+          customEmail: prev[lead.id]?.customEmail,
+          updatedAt: new Date().toISOString(),
+        },
+      }));
+      void deleteSavedLead(lead.id);
+    } else {
+      const existingTracker = notesMap[lead.id];
+      const nextTracker: LeadNotesState = {
+        status:
+          existingTracker?.status && existingTracker.status !== 'new'
+            ? existingTracker.status
+            : 'shortlisted',
+        notes: existingTracker?.notes ?? '',
+        customEmail:
+          existingTracker?.customEmail ||
+          lead.socialEnrichment?.email ||
+          undefined,
+        updatedAt: new Date().toISOString(),
+      };
+      setSavedLeadsMap((prev) => ({ ...prev, [lead.id]: lead }));
+      setNotesMap((prev) => ({
+        ...prev,
+        [lead.id]: nextTracker,
+      }));
+      void persistLeadRecord(lead, nextTracker);
+    }
+  };
+
+  const handleBulkShortlist = () => {
+    if (
+      !requirePaidPlan(
+        'Saving leads & managing your Outreach Shortlist require a paid plan (₹99/week or ₹199/month).'
+      )
+    ) {
+      return;
+    }
+    const selected = filteredLeads.filter((l) => checkedIds[l.id]);
+    if (selected.length === 0) return;
+    setSavedLeadsMap((prev) => {
+      const next = { ...prev };
+      selected.forEach((l) => {
+        next[l.id] = l;
+      });
+      return next;
+    });
+    setNotesMap((prev) => {
+      const next = { ...prev };
+      selected.forEach((l) => {
+        const nextTracker: LeadNotesState = {
+          status:
+            prev[l.id]?.status && prev[l.id]?.status !== 'new'
+              ? prev[l.id].status
+              : 'shortlisted',
+          notes: prev[l.id]?.notes ?? '',
+          customEmail:
+            prev[l.id]?.customEmail || l.socialEnrichment?.email || undefined,
+          updatedAt: new Date().toISOString(),
+        };
+        next[l.id] = nextTracker;
+        void persistLeadRecord(l, nextTracker);
+      });
+      return next;
+    });
+  };
+
+  const handleUpdateTracker = (
+    leadId: string,
+    patch: Partial<LeadNotesState>
+  ) => {
+    if (
+      !requirePaidPlan(
+        'Saving CRM pipeline status & lead notes requires a paid plan (₹99/week or ₹199/month).'
+      )
+    ) {
+      return;
+    }
+    const allLookup: Record<string, BusinessLead> = { ...savedLeadsMap };
+    leads.forEach((l) => {
+      allLookup[l.id] = l;
+    });
+    const targetLead = allLookup[leadId];
+
+    const now = new Date().toISOString();
+    const existing = notesMap[leadId] ?? {
+      status: 'new' as LeadStatus,
+      notes: '',
+      updatedAt: now,
+    };
+
+    let nextInteractions = [...(existing.interactions ?? [])];
+    let nextConvertedAt = existing.convertedAt ?? null;
+
+    if (patch.status && patch.status !== existing.status) {
+      const statusLabel =
+        patch.status === 'booked'
+          ? 'Converted'
+          : patch.status.charAt(0).toUpperCase() + patch.status.slice(1);
+      const interaction: LeadInteraction = {
+        id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        type: 'status_change',
+        summary: `Updated pipeline status to ${statusLabel}`,
+        timestamp: now,
+      };
+      nextInteractions = [interaction, ...nextInteractions].slice(0, 50);
+      if (patch.status === 'booked' && !nextConvertedAt) {
+        nextConvertedAt = now;
+      } else if (patch.status !== 'booked') {
+        nextConvertedAt = null;
+      }
+    }
+
+    const nextTracker: LeadNotesState = {
+      ...existing,
+      ...patch,
+      convertedAt: nextConvertedAt,
+      interactions: nextInteractions,
+      updatedAt: now,
+    };
+
+    if (
+      targetLead &&
+      (nextTracker.status === 'shortlisted' ||
+        nextTracker.status === 'pitched' ||
+        nextTracker.status === 'replied' ||
+        nextTracker.status === 'booked' ||
+        (nextTracker.outreachCount ?? 0) > 0 ||
+        savedLeadsMap[leadId])
+    ) {
+      setSavedLeadsMap((sPrev) => ({ ...sPrev, [leadId]: targetLead }));
+      void persistLeadRecord(targetLead, nextTracker);
+    }
+
+    setNotesMap((prev) => ({
+      ...prev,
+      [leadId]: nextTracker,
+    }));
+  };
+
+  const handleLogInteraction = (
+    leadId: string,
+    type: LeadInteractionType,
+    summary: string,
+    countsAsOutreach = false
+  ) => {
+    if (
+      !requirePaidPlan(
+        'Logging outreach interactions & CRM touchpoints requires a paid plan (₹99/week or ₹199/month).'
+      )
+    ) {
+      return;
+    }
+    const allLookup: Record<string, BusinessLead> = { ...savedLeadsMap };
+    leads.forEach((l) => {
+      allLookup[l.id] = l;
+    });
+    const targetLead = allLookup[leadId];
+    const now = new Date().toISOString();
+
+    const existing = notesMap[leadId] ?? {
+      status: 'new' as LeadStatus,
+      notes: '',
+      outreachCount: 0,
+      lastContactedAt: null,
+      convertedAt: null,
+      interactions: [],
+      updatedAt: now,
+    };
+
+    const newEvent: LeadInteraction = {
+      id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type,
+      summary,
+      timestamp: now,
+    };
+
+    const nextOutreachCount =
+      (existing.outreachCount ?? 0) + (countsAsOutreach ? 1 : 0);
+    const nextLastContacted = countsAsOutreach
+      ? now
+      : existing.lastContactedAt ?? null;
+    const nextStatus: LeadStatus =
+      countsAsOutreach &&
+      (existing.status === 'new' || existing.status === 'shortlisted')
+        ? 'pitched'
+        : existing.status;
+
+    const nextTracker: LeadNotesState = {
+      ...existing,
+      status: nextStatus,
+      outreachCount: nextOutreachCount,
+      lastContactedAt: nextLastContacted,
+      interactions: [newEvent, ...(existing.interactions ?? [])].slice(0, 50),
+      updatedAt: now,
+    };
+
+    if (targetLead) {
+      setSavedLeadsMap((sPrev) => ({ ...sPrev, [leadId]: targetLead }));
+      void persistLeadRecord(targetLead, nextTracker);
+    }
+
+    setNotesMap((prev) => ({
+      ...prev,
+      [leadId]: nextTracker,
+    }));
+  };
+
+  const handleMarkConverted = (leadId: string) => {
+    if (
+      !requirePaidPlan(
+        'Marking leads as Converted & tracking win rates requires a paid plan (₹99/week or ₹199/month).'
+      )
+    ) {
+      return;
+    }
+    const allLookup: Record<string, BusinessLead> = { ...savedLeadsMap };
+    leads.forEach((l) => {
+      allLookup[l.id] = l;
+    });
+    const targetLead = allLookup[leadId];
+    const now = new Date().toISOString();
+    const existing = notesMap[leadId] ?? {
+      status: 'new' as LeadStatus,
+      notes: '',
+      outreachCount: 0,
+      lastContactedAt: null,
+      convertedAt: null,
+      interactions: [],
+      updatedAt: now,
+    };
+
+    const currentlyConverted = existing.status === 'booked';
+    const nextStatus: LeadStatus = currentlyConverted ? 'replied' : 'booked';
+    const event: LeadInteraction = {
+      id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: 'status_change',
+      summary: currentlyConverted
+        ? 'Reopened prospect from Converted status'
+        : 'Marked as Converted (Meeting / Deal Booked)',
+      timestamp: now,
+    };
+
+    const nextTracker: LeadNotesState = {
+      ...existing,
+      status: nextStatus,
+      convertedAt: currentlyConverted ? null : now,
+      interactions: [event, ...(existing.interactions ?? [])].slice(0, 50),
+      updatedAt: now,
+    };
+
+    if (targetLead) {
+      setSavedLeadsMap((sPrev) => ({ ...sPrev, [leadId]: targetLead }));
+      void persistLeadRecord(targetLead, nextTracker);
+    }
+
+    setNotesMap((prev) => ({
+      ...prev,
+      [leadId]: nextTracker,
+    }));
+  };
+
+  const checkedList = useMemo(
+    () => filteredLeads.filter((l) => checkedIds[l.id]),
+    [filteredLeads, checkedIds]
+  );
+
+  const exportTargetLeads =
+    checkedList.length > 0 ? checkedList : filteredLeads;
+
+  const handleExportCsv = () => {
+    if (
+      !requirePaidPlan(
+        'Exporting lead lists to CSV spreadsheets requires a paid plan (₹99/week or ₹199/month).'
+      )
+    ) {
+      return;
+    }
+    if (exportTargetLeads.length === 0) return;
+    const slug = (categoryQuery || 'leads')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    exportLeadsToCsv(
+      exportTargetLeads,
+      notesMap,
+      `leadfind-${slug || 'prospects'}.csv`
+    );
+  };
+
+  const allTrackedLeads = useMemo(() => {
+    const combined: Record<string, BusinessLead> = { ...savedLeadsMap };
+    leads.forEach((l) => {
+      if (!combined[l.id]) {
+        combined[l.id] = l;
+      }
+    });
+    return Object.values(combined);
+  }, [savedLeadsMap, leads]);
+
+  const drawerLead = useMemo(() => {
+    if (!drawerLeadId) return null;
+    return (
+      leads.find((l) => l.id === drawerLeadId) ||
+      savedLeadsMap[drawerLeadId] ||
+      null
+    );
+  }, [drawerLeadId, leads, savedLeadsMap]);
+
+  // Hydrate live Google Maps photos for saved/shortlisted leads when opened in drawer
+  useEffect(() => {
+    if (!drawerLead || !placesLib) return;
+    if (drawerLead.previewPhotoUri || drawerLead.id.startsWith('multi_')) return;
+
+    let cancelled = false;
+    const hydratePhotos = async () => {
+      try {
+        const place = new placesLib.Place({ id: drawerLead.id });
+        await place.fetchFields({ fields: ['photos'] });
+        if (cancelled) return;
+        const photos = place.photos ?? [];
+        if (photos.length === 0) return;
+
+        const uris: string[] = [];
+        for (const p of photos.slice(0, 5)) {
+          try {
+            const u = p.getURI({ maxWidth: 640, maxHeight: 420 });
+            if (u) uris.push(u);
+          } catch {
+            // Ignore failed URI extraction
+          }
+        }
+        if (uris.length === 0) return;
+
+        const attributions = (photos[0].authorAttributions ?? []).map((attr) => ({
+          displayName: attr.displayName || 'Google Maps Contributor',
+          uri: attr.uri || null,
+        }));
+
+        setSavedLeadsMap((prev) =>
+          prev[drawerLead.id]
+            ? {
+                ...prev,
+                [drawerLead.id]: {
+                  ...prev[drawerLead.id],
+                  photosCount: Math.max(prev[drawerLead.id].photosCount, photos.length),
+                  previewPhotoUri: uris[0],
+                  photoUris: uris,
+                  previewPhotoAttributions: attributions,
+                },
+              }
+            : prev
+        );
+        setLeads((prev) =>
+          prev.map((l) =>
+            l.id === drawerLead.id
+              ? {
+                  ...l,
+                  photosCount: Math.max(l.photosCount, photos.length),
+                  previewPhotoUri: uris[0],
+                  photoUris: uris,
+                  previewPhotoAttributions: attributions,
+                }
+              : l
+          )
+        );
+      } catch {
+        // Ignore transient Places photo fetch errors
+      }
+    };
+
+    void hydratePhotos();
+    return () => {
+      cancelled = true;
+    };
+  }, [drawerLead?.id, drawerLead?.previewPhotoUri, placesLib, setSavedLeadsMap]);
+
+  const breadcrumbTitle =
+    activeView === 'discover'
+      ? 'Discover Leads'
+      : activeView === 'shortlist'
+        ? 'Outreach Shortlist'
+        : activeView === 'conversions'
+          ? 'Conversion Report'
+          : 'Pitch Playbook';
+
+  const hasActiveAuditFilters = countActiveAuditFilters(auditFilters) > 0;
+
+  const openAgencyModal = (tab: 'identity' | 'email' | 'whatsapp' = 'identity') => {
+    setSettingsTab(tab);
+    setSettingsModalOpen(true);
+  };
+
+  const openLeadDrawer = (lead: BusinessLead) => {
+    setSelectedLeadId(lead.id);
+    setDrawerLeadId(lead.id);
+  };
+
+  const navigateWorkspaceView = (view: WorkspaceView) => {
+    setActiveView(view);
+  };
+
+  useEffect(() => {
+    if (user && enterWorkspaceOnAuthRef.current) {
+      enterWorkspaceOnAuthRef.current = false;
+      setShowHomePage(false);
+    }
+  }, [user]);
+
+  const [shortcutNotice, setShortcutNotice] = useState<string | null>(null);
+  const shortcutTimerRef = useRef<number | null>(null);
+
+  const showShortcutNotice = useCallback((message: string) => {
+    setShortcutNotice(message);
+    if (shortcutTimerRef.current !== null) {
+      window.clearTimeout(shortcutTimerRef.current);
+    }
+    shortcutTimerRef.current = window.setTimeout(() => {
+      setShortcutNotice(null);
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (shortcutTimerRef.current !== null) {
+        window.clearTimeout(shortcutTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tagName = target?.tagName ?? '';
+      const isTyping =
+        tagName === 'INPUT' ||
+        tagName === 'TEXTAREA' ||
+        tagName === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      // Esc closes active modals, drawer, mobile nav, or map pin selection
+      if (e.key === 'Escape') {
+        if (authModalOpen) {
+          e.preventDefault();
+          setAuthModalOpen(false);
+          pendingSearchRef.current = null;
+          pendingUpgradeReasonRef.current = null;
+          setPendingQueryLabel(null);
+          return;
+        }
+        if (pricingModalOpen) {
+          e.preventDefault();
+          setPricingModalOpen(false);
+          setPricingInitialTab('plans');
+          setUpgradeReason(null);
+          return;
+        }
+        if (settingsModalOpen) {
+          e.preventDefault();
+          setSettingsModalOpen(false);
+          return;
+        }
+        if (drawerLeadId) {
+          e.preventDefault();
+          setDrawerLeadId(null);
+          return;
+        }
+        if (mobileNavOpen) {
+          e.preventDefault();
+          setMobileNavOpen(false);
+          return;
+        }
+        if (selectedLeadId) {
+          e.preventDefault();
+          setSelectedLeadId(null);
+          return;
+        }
+        return;
+      }
+
+      if (showHomePage) return;
+
+      const anyModalOpen =
+        authModalOpen || pricingModalOpen || settingsModalOpen;
+
+      // Ctrl/Cmd + Enter triggers a business scan even while typing in fields
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        if (!anyModalOpen && !isScanning && placesLib) {
+          e.preventDefault();
+          handleSubmitSearch();
+          showShortcutNotice('Scanning businesses (Ctrl+Enter)');
+        }
+        return;
+      }
+
+      // Ctrl/Cmd + S saves checked leads or the focused/drawer lead to Shortlist
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (anyModalOpen) return;
+
+        if (!hasUnlimitedPlan) {
+          requirePaidPlan(
+            'Saving & shortlisting leads into your CRM pipeline requires a paid plan (₹99/week or ₹199/month).'
+          );
+          return;
+        }
+
+        if (checkedList.length > 0) {
+          handleBulkShortlist();
+          showShortcutNotice(
+            `Saved ${checkedList.length} lead${checkedList.length === 1 ? '' : 's'} to Shortlist`
+          );
+          return;
+        }
+
+        const activeId = drawerLeadId || selectedLeadId;
+        const activeTarget = activeId
+          ? filteredLeads.find((l) => l.id === activeId) ||
+            leads.find((l) => l.id === activeId) ||
+            savedLeadsMap[activeId] ||
+            null
+          : null;
+
+        if (activeTarget) {
+          const alreadySaved = Boolean(savedLeadsMap[activeTarget.id]);
+          handleToggleShortlist(activeTarget);
+          showShortcutNotice(
+            alreadySaved
+              ? `Removed ${activeTarget.name} from Shortlist`
+              : `Saved ${activeTarget.name} to Shortlist`
+          );
+        } else {
+          showShortcutNotice('Select or check a lead first to save (Ctrl+S)');
+        }
+        return;
+      }
+
+      // '/' focuses the category search bar when not already typing
+      if (e.key === '/' && !isTyping && !anyModalOpen && !drawerLeadId) {
+        e.preventDefault();
+        setActiveView('discover');
+        window.setTimeout(() => {
+          const input = document.getElementById(
+            'lead-category-input'
+          ) as HTMLInputElement | null;
+          input?.focus();
+          input?.select();
+        }, 0);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  });
+
+  const planSummaryText = !user
+    ? 'Sign in to Search'
+    : hasUnlimitedPlan && account?.planExpiresAt
+      ? `Pro active until ${new Date(account.planExpiresAt).toLocaleDateString()}`
+      : `${freeSearchesRemaining}/${freeDailyLimit} searches left today`;
+
+  if (showHomePage) {
+    return (
+      <HomePage
+        isSignedIn={Boolean(user)}
+        userEmail={user?.email ?? null}
+        authError={authError}
+        onStartFree={() => {
+          enterWorkspaceOnAuthRef.current = true;
+          void signInWithGoogle();
+        }}
+        onOpenWorkspace={() => setShowHomePage(false)}
+        onLaunchSearch={(query, location) => {
+          setCategoryQuery(query);
+          setSelectedIncludedType(undefined);
+          setLocationText(location);
+          setActiveView('discover');
+          setShowHomePage(false);
+          if (user) {
+            void runPlaceSearch({ query, locationLabel: location });
+          } else {
+            pendingSearchRef.current = { query, locationLabel: location };
+            setPendingQueryLabel(
+              location ? `${query} in ${location}` : query
+            );
+            setAuthModalOpen(true);
+          }
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex bg-slate-50 text-slate-900 overflow-x-hidden">
+      {/* Desktop Left Sidebar (240px) */}
+      <aside className="hidden lg:flex lg:w-60 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 z-30">
+        <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between gap-2">
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setShowHomePage(true);
+            }}
+            className="flex flex-col leading-tight whitespace-nowrap min-w-0"
+          >
+            <span className="text-base font-bold tracking-tight text-slate-900">LeadFind</span>
+            <span className="text-[10px] font-medium text-slate-500">by Vine B Digital</span>
+          </a>
+        </div>
+
+        <nav className="p-3 space-y-1 flex-1 overflow-y-auto" aria-label="Main navigation">
+          <button
+            type="button"
+            onClick={() => setShowHomePage(true)}
+            className="w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center gap-2.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
+          >
+            <Home className="w-4 h-4" />
+            Home
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveView('discover')}
+            className={`w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center justify-between transition-colors cursor-pointer ${
+              activeView === 'discover'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <Compass className="w-4 h-4" />
+              Discover Leads
+            </span>
+            {leads.length > 0 && (
+              <span
+                className={`text-xs font-mono tabular-nums ${
+                  activeView === 'discover' ? 'text-slate-300' : 'text-slate-400'
+                }`}
+              >
+                {leads.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigateWorkspaceView('shortlist')}
+            className={`w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center justify-between transition-colors cursor-pointer ${
+              activeView === 'shortlist'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <Bookmark className="w-4 h-4" />
+              Outreach Shortlist
+            </span>
+            <span
+              className={`text-xs font-mono tabular-nums ${
+                activeView === 'shortlist' ? 'text-slate-300' : 'text-slate-400'
+              }`}
+            >
+              {shortlistLeads.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigateWorkspaceView('conversions')}
+            className={`w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center justify-between transition-colors cursor-pointer ${
+              activeView === 'conversions'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <BarChart3 className="w-4 h-4" />
+              Conversion Report
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigateWorkspaceView('playbook')}
+            className={`w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center justify-between transition-colors cursor-pointer ${
+              activeView === 'playbook'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <MessageSquareText className="w-4 h-4" />
+              Pitch Playbook
+            </span>
+          </button>
+
+          <div className="pt-5 pb-1.5 px-3 text-xs font-medium text-slate-400">
+            Quick Categories
+          </div>
+          <div className="space-y-0.5">
+            {SEARCH_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => handlePresetClick(preset)}
+                className={`w-full text-left px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  categoryQuery.toLowerCase() === preset.query &&
+                  activeView === 'discover'
+                    ? 'bg-blue-50 text-blue-700'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        </nav>
+
+        <div className="p-3 border-t border-slate-200 space-y-2">
+          <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-slate-800 truncate">
+                {!user
+                  ? 'Guest Preview'
+                  : hasUnlimitedPlan
+                    ? account?.plan === 'weekly_99'
+                      ? 'Weekly Pro'
+                      : 'Monthly Pro'
+                    : 'Free Search'}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (user) {
+                    setPricingInitialTab('plans');
+                    setPricingModalOpen(true);
+                  } else {
+                    setAuthModalOpen(true);
+                  }
+                }}
+                className="text-[11px] font-semibold text-blue-700 hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <Sparkles className="w-3 h-3" />
+                {!user ? 'Sign In' : hasUnlimitedPlan ? 'Manage' : 'Upgrade'}
+              </button>
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-600">
+              {planSummaryText}
+            </div>
+            {user && !hasUnlimitedPlan && (
+              <div className="flex items-center justify-between gap-1 text-[10px] text-slate-500 pt-0.5 border-t border-slate-200/70">
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3 text-blue-600 shrink-0" />
+                  12:00 AM reset
+                </span>
+                <ResetCountdownTimer
+                  nextResetAt={nextResetAt}
+                  className="font-semibold text-slate-800"
+                />
+              </div>
+            )}
+          </div>
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setPricingInitialTab('admin');
+                setPricingModalOpen(true);
+              }}
+              className="w-full px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg flex items-center justify-between transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Verify UTRs (Admin)
+              </span>
+              {(paymentInfo.pendingUtrCount ?? 0) > 0 && (
+                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-amber-100 text-amber-800 rounded">
+                  {paymentInfo.pendingUtrCount}
+                </span>
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => openAgencyModal('identity')}
+            className="w-full px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between transition-colors cursor-pointer"
+          >
+            <span className="truncate">{agencyProfile.agencyName}</span>
+            <Settings2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+          </button>
+
+          {user ? (
+            <div className="px-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span className="truncate">{user.email}</span>
+              <button
+                type="button"
+                onClick={() => void signOutUser()}
+                title="Sign out"
+                className="text-slate-500 hover:text-slate-900 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <LogOut className="w-3 h-3" />
+                Out
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              className="w-full px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              Sign in with Google
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* Mobile Drawer Nav */}
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden bg-slate-950/40"
+          onClick={() => setMobileNavOpen(false)}
+        >
+          <div
+            className="w-64 h-full bg-white border-r border-slate-200 p-4 flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-4 border-b border-slate-200">
+              <div className="flex flex-col leading-tight">
+                <span className="text-base font-bold text-slate-900">LeadFind</span>
+                <span className="text-[10px] font-medium text-slate-500">by Vine B Digital</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(false)}
+                aria-label="Close navigation"
+                className="p-1.5 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="py-3 space-y-1 flex-1 overflow-y-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setShowHomePage(true);
+                }}
+                className="w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100"
+              >
+                Home
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveView('discover');
+                  setMobileNavOpen(false);
+                }}
+                className="w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100"
+              >
+                Discover Leads
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  navigateWorkspaceView('shortlist');
+                }}
+                className="w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 flex items-center justify-between"
+              >
+                <span>Outreach Shortlist ({shortlistLeads.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  navigateWorkspaceView('conversions');
+                }}
+                className="w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 flex items-center justify-between"
+              >
+                <span>Conversion Report</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  navigateWorkspaceView('playbook');
+                }}
+                className="w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 flex items-center justify-between"
+              >
+                <span>Pitch Playbook</span>
+              </button>
+            </div>
+            <div className="pt-3 border-t border-slate-200 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  if (user) {
+                    setPricingInitialTab('plans');
+                    setPricingModalOpen(true);
+                  } else {
+                    setAuthModalOpen(true);
+                  }
+                }}
+                className="w-full px-3 py-2 text-xs font-semibold bg-blue-50 text-blue-700 rounded-lg text-left space-y-1"
+              >
+                <div>{user ? `${planSummaryText} · Upgrade` : 'Sign in to Search'}</div>
+                {user && !hasUnlimitedPlan && (
+                  <div className="text-[10px] font-normal text-blue-800 flex items-center gap-1.5">
+                    <Clock className="w-3 h-3 shrink-0" />
+                    <span>Resets at 12:00 AM in</span>
+                    <ResetCountdownTimer nextResetAt={nextResetAt} className="font-semibold" />
+                  </div>
+                )}
+              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    setPricingInitialTab('admin');
+                    setPricingModalOpen(true);
+                  }}
+                  className="w-full px-3 py-2 text-xs font-semibold bg-amber-50 text-amber-900 border border-amber-200 rounded-lg text-left flex items-center justify-between"
+                >
+                  <span>Verify UTRs (Admin)</span>
+                  {(paymentInfo.pendingUtrCount ?? 0) > 0 && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-bold bg-amber-200 text-amber-950 rounded">
+                      {paymentInfo.pendingUtrCount}
+                    </span>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  openAgencyModal('identity');
+                }}
+                className="w-full px-3 py-2 text-xs font-medium bg-slate-100 text-slate-800 rounded-lg text-left"
+              >
+                Agency & Outreach APIs
+              </button>
+              {user && (
+                <button
+                  type="button"
+                  onClick={() => void signOutUser()}
+                  className="w-full px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 text-left"
+                >
+                  Sign out ({user.email})
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 lg:pl-60 flex flex-col min-w-0">
+        {/* Top Header */}
+        <header className="h-14 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-20">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation"
+              className="lg:hidden p-1.5 text-slate-600 hover:text-slate-900 rounded-md shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="text-xs sm:text-sm flex items-center gap-2 truncate">
+              <span className="text-slate-400 hidden sm:inline">Workspace</span>
+              <span className="text-slate-300 hidden sm:inline">/</span>
+              <h1 className="font-semibold text-slate-900 truncate">
+                {breadcrumbTitle}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Hot Lead Audible & Desktop Alert Controls */}
+            <div className="hidden md:inline-flex items-center rounded-lg border border-slate-200 bg-white divide-x divide-slate-200 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !soundAlertEnabled;
+                  setSoundAlertEnabled(next);
+                  if (next) playHotLeadChime();
+                }}
+                title="Toggle audible chime when a Hot Lead (Score > 80) is found"
+                className={`px-2.5 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  soundAlertEnabled
+                    ? 'bg-orange-50/80 text-orange-800'
+                    : 'text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                {soundAlertEnabled ? (
+                  <Volume2 className="w-3.5 h-3.5 text-orange-600" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+                <span>Hot Sound</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleToggleBrowserNotify();
+                }}
+                title="Toggle desktop browser notification when a Hot Lead (Score > 80) is found"
+                className={`px-2.5 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  browserNotifyEnabled
+                    ? 'bg-blue-50 text-blue-700'
+                    : 'text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                {browserNotifyEnabled ? (
+                  <Bell className="w-3.5 h-3.5 text-blue-600" />
+                ) : (
+                  <BellOff className="w-3.5 h-3.5" />
+                )}
+                <span>Alerts</span>
+              </button>
+            </div>
+
+            {user && isAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPricingInitialTab('admin');
+                  setUpgradeReason(null);
+                  setPricingModalOpen(true);
+                }}
+                title="Admin UTR Verification Queue (only visible to vinebdigital01@gmail.com)"
+                className="px-2 sm:px-3 py-1.5 text-xs font-semibold rounded-lg border border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100 transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span className="hidden sm:inline">Verify UTRs (Admin)</span>
+                <span className="sm:hidden">Admin</span>
+                {(paymentInfo.pendingUtrCount ?? 0) > 0 && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-bold bg-amber-200 text-amber-950 rounded">
+                    {paymentInfo.pendingUtrCount}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {user ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setPricingInitialTab('plans');
+                  setUpgradeReason(null);
+                  setPricingModalOpen(true);
+                }}
+                className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+                  hasUnlimitedPlan
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-mono tabular-nums hidden sm:inline">
+                  {hasUnlimitedPlan ? 'Pro Active' : 'Upgrade Plan'}
+                </span>
+                <span className="font-mono tabular-nums sm:hidden">
+                  {hasUnlimitedPlan ? 'Pro' : 'Upgrade'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                disabled={!authReady}
+                className="px-2.5 sm:px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-800 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span>Sign in</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => openAgencyModal('email')}
+              className="hidden sm:inline-flex px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 transition-colors items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+              Email & WA APIs
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={exportTargetLeads.length === 0}
+              className="px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap cursor-pointer"
+            >
+              {!hasUnlimitedPlan ? (
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Download className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="hidden sm:inline">
+                {checkedList.length > 0
+                  ? `Export Selected (${checkedList.length})`
+                  : `Export CSV (${exportTargetLeads.length})`}
+              </span>
+              <span className="sm:hidden">CSV ({exportTargetLeads.length})</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Main Workspace Body */}
+        <main className="flex-1 p-4 sm:p-6 space-y-5 max-w-[1600px] w-full mx-auto">
+          {!hasApiKey && (
+            <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3 rounded-xl text-sm">
+              Google Maps API key is missing from environment configuration.
+              Please configure{' '}
+              <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> or
+              enable Google Maps Platform in AI Studio Settings.
+            </div>
+          )}
+
+          {(apiStatus === APILoadingStatus.FAILED ||
+            apiStatus === APILoadingStatus.AUTH_FAILURE) && (
+            <div className="bg-red-50 border border-red-200 text-red-900 px-4 py-3 rounded-xl text-sm">
+              Unable to load Google Maps Platform services. Please check your
+              API key configuration and enabled APIs (Maps JavaScript API and
+              Places API New).
+            </div>
+          )}
+
+          {activeView === 'playbook' ? (
+            <PitchTemplatesView
+              agency={agencyProfile}
+              leads={leads.length > 0 ? leads : shortlistLeads}
+              hasUnlimitedPlan={hasUnlimitedPlan}
+              onRequireUpgrade={requirePaidPlan}
+              onOpenSettings={() => openAgencyModal('email')}
+              onGoToDiscover={() => setActiveView('discover')}
+            />
+          ) : activeView === 'conversions' ? (
+            <ConversionReportView
+              leads={allTrackedLeads}
+              notesMap={notesMap}
+              hasUnlimitedPlan={hasUnlimitedPlan}
+              onRequireUpgrade={requirePaidPlan}
+              onOpenDrawer={openLeadDrawer}
+              onGoToDiscover={() => setActiveView('discover')}
+            />
+          ) : (
+            <>
+              <SearchFilterBar
+                showSearchForm={activeView === 'discover'}
+                categoryQuery={categoryQuery}
+                selectedIncludedType={selectedIncludedType}
+                locationText={locationText}
+                searchFilters={searchFilters}
+                auditFilters={auditFilters}
+                isScanning={isScanning}
+                placesReady={Boolean(placesLib)}
+                totalLeadsCount={activeSourceLeads.length}
+                filteredLeadsCount={filteredLeads.length}
+                sortField={sortField}
+                crmStatusCounts={crmStatusCounts}
+                onChangeCategory={(q, type) => {
+                  setCategoryQuery(q);
+                  setSelectedIncludedType(type);
+                }}
+                onSelectPreset={handlePresetClick}
+                onChangeLocationText={setLocationText}
+                onSelectLocation={handleLocationSelected}
+                onClearLocation={() => setSelectedLocation(null)}
+                onChangeSearchFilters={(patch) =>
+                  setSearchFilters((prev) => ({ ...prev, ...patch }))
+                }
+                onResetSearchFilters={() =>
+                  setSearchFilters(DEFAULT_SEARCH_FILTERS)
+                }
+                onSubmitSearch={handleSubmitSearch}
+                onChangeAuditFilters={(patch) =>
+                  setAuditFilters((prev) => ({ ...prev, ...patch }))
+                }
+                onResetAuditFilters={() =>
+                  setAuditFilters(DEFAULT_AUDIT_FILTERS)
+                }
+                onSelectSortPreset={handleSelectSortPreset}
+                isEnrichingSocials={isEnrichingSocials}
+                hasUnlimitedPlan={hasUnlimitedPlan}
+                canUseFilters={canUseFilters}
+                canShowDiscoveryFeatures={hasDiscoveryAccess}
+                onRequireUpgrade={requirePaidPlan}
+              />
+
+              {user && !hasUnlimitedPlan && freeSearchesRemaining <= 0 && (
+                <div className="bg-amber-50 border border-amber-200 text-amber-950 px-4 py-3 rounded-xl text-xs sm:text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Clock className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      Today&apos;s 3 free searches are used. Free access &amp; filters reset at{' '}
+                      <strong>12:00 AM</strong> in{' '}
+                      <ResetCountdownTimer
+                        nextResetAt={nextResetAt}
+                        className="px-1.5 py-0.5 rounded bg-white border border-amber-300 font-bold text-slate-900"
+                      />
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUpgradeReason(
+                        'Daily free searches exhausted. Upgrade now for immediate searches and full paid tools.'
+                      );
+                      setPricingInitialTab('plans');
+                      setPricingModalOpen(true);
+                    }}
+                    className="px-3.5 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 shrink-0 cursor-pointer self-start sm:self-auto"
+                  >
+                    Upgrade Plan
+                  </button>
+                </div>
+              )}
+
+              {scanError && (
+                <div className="bg-red-50 border border-red-200 text-red-800 px-4 py-3 rounded-xl text-sm">
+                  {scanError}
+                </div>
+              )}
+
+              {hasDiscoveryAccess && hotLeadBanner && (
+                <div className="bg-orange-50 border border-orange-200 text-orange-950 px-4 py-3 rounded-xl text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Flame className="w-4 h-4 fill-orange-500 text-orange-600 shrink-0" />
+                    <span>
+                      <strong>
+                        {hotLeadBanner.count} Hot Lead
+                        {hotLeadBanner.count === 1 ? '' : 's'}
+                      </strong>{' '}
+                      captured (Score &gt; 80) · Top opportunity:{' '}
+                      <strong>{hotLeadBanner.topLead.name}</strong> (
+                      <span className="font-mono tabular-nums font-semibold">
+                        {hotLeadBanner.topScore}/100
+                      </span>
+                      )
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openLeadDrawer(hotLeadBanner.topLead)}
+                      className="px-3 py-1.5 text-xs font-semibold bg-orange-600 text-white rounded-lg hover:bg-orange-700 cursor-pointer"
+                    >
+                      Inspect & Pitch Now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHotLeadBanner(null)}
+                      aria-label="Dismiss hot lead alert"
+                      className="p-1 text-orange-700 hover:text-orange-950 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {noGmbNotice && (
+                <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3 rounded-xl text-sm">
+                  {noGmbNotice}
+                </div>
+              )}
+
+              {/* Live Audit Summary Strip */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 border border-slate-200 rounded-xl overflow-hidden">
+                <div className="bg-white p-3.5 sm:p-4">
+                  <div className="text-xs font-medium text-slate-500">
+                    {activeView === 'shortlist'
+                      ? 'Shortlisted Prospects'
+                      : 'Businesses Discovered'}
+                  </div>
+                  <div className="text-xl sm:text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
+                    {metrics.total}
+                  </div>
+                </div>
+
+                <div className="bg-white p-3.5 sm:p-4">
+                  <div className="text-xs font-medium text-slate-500">
+                    Missing Website
+                  </div>
+                  {hasDiscoveryAccess ? (
+                    <div className="mt-1 flex items-baseline gap-2">
+                      <span className="text-xl sm:text-2xl font-bold text-red-700 font-mono tabular-nums">
+                        {metrics.noWebsite}
+                      </span>
+                      <span className="text-xs text-slate-500 font-mono tabular-nums">
+                        ({metrics.noWebsitePct}%)
+                      </span>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        requirePaidPlan(
+                          "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month)."
+                        )
+                      }
+                      className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 hover:text-amber-950 cursor-pointer"
+                    >
+                      <Lock className="w-3.5 h-3.5 text-amber-600" />
+                      Pro Audit
+                    </button>
+                  )}
+                </div>
+
+                <div className="bg-white p-3.5 sm:p-4">
+                  <div className="text-xs font-medium text-slate-500">
+                    Needs GMB Optimization
+                  </div>
+                  {hasDiscoveryAccess ? (
+                    <div className="text-xl sm:text-2xl font-bold text-amber-700 mt-1 font-mono tabular-nums">
+                      {metrics.weakGmb}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        requirePaidPlan(
+                          "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month)."
+                        )
+                      }
+                      className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 hover:text-amber-950 cursor-pointer"
+                    >
+                      <Lock className="w-3.5 h-3.5 text-amber-600" />
+                      Pro Audit
+                    </button>
+                  )}
+                </div>
+
+                <div className="bg-white p-3.5 sm:p-4">
+                  <div className="text-xs font-medium text-slate-500">
+                    Saved in Outreach List
+                  </div>
+                  {hasDiscoveryAccess ? (
+                    <div className="text-xl sm:text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
+                      {metrics.shortlisted}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        requirePaidPlan(
+                          "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month)."
+                        )
+                      }
+                      className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 hover:text-amber-950 cursor-pointer"
+                    >
+                      <Lock className="w-3.5 h-3.5 text-amber-600" />
+                      Pro CRM
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Bulk Actions & Mobile Pane Switcher */}
+              <div className="flex items-center justify-between gap-3 xl:hidden">
+                <div className="inline-flex p-1 bg-slate-200/70 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setMobilePane('list')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md ${
+                      mobilePane === 'list'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    List ({filteredLeads.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobilePane('map')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md ${
+                      mobilePane === 'map'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    Map
+                  </button>
+                </div>
+
+                {checkedList.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleBulkShortlist}
+                      className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-800 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Bookmark className="w-3.5 h-3.5" />
+                      Save ({checkedList.length})
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {checkedList.length > 0 && (
+                <div className="hidden xl:flex items-center justify-between bg-white border border-slate-200 rounded-xl px-4 py-2.5">
+                  <span className="text-xs font-medium text-slate-700 font-mono tabular-nums">
+                    {checkedList.length} lead{checkedList.length === 1 ? '' : 's'} selected
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleBulkShortlist}
+                      className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-800 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Bookmark className="w-3.5 h-3.5" />
+                      Save Selected to Shortlist
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportCsv}
+                      className="px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {!hasUnlimitedPlan ? (
+                        <Lock className="w-3.5 h-3.5" />
+                      ) : (
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                      )}
+                      Export Selected CSV
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Split View: High-Density Table + Live Map */}
+              <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
+                <div
+                  className={`xl:col-span-7 ${
+                    mobilePane === 'map' ? 'hidden xl:block' : 'block'
+                  }`}
+                >
+                  <LeadTable
+                    leads={filteredLeads}
+                    selectedLeadId={selectedLeadId}
+                    checkedIds={checkedIds}
+                    notesMap={notesMap}
+                    isLoading={isScanning}
+                    hasSearched={hasSearched}
+                    sortField={sortField}
+                    sortAsc={sortAsc}
+                    onSort={handleSort}
+                    onToggleCheck={handleToggleCheck}
+                    onToggleCheckAll={handleToggleCheckAll}
+                    onSelectLead={(lead) => setSelectedLeadId(lead.id)}
+                    onOpenDrawer={openLeadDrawer}
+                    onToggleShortlist={handleToggleShortlist}
+                    onQuickStartSearch={handleSubmitSearch}
+                    hasActiveFilters={hasActiveAuditFilters}
+                    onResetFilters={() =>
+                      setAuditFilters(DEFAULT_AUDIT_FILTERS)
+                    }
+                    hasUnlimitedPlan={hasUnlimitedPlan}
+                    canUseFilters={canUseFilters}
+                    canShowDiscoveryFeatures={hasDiscoveryAccess}
+                    onRequireUpgrade={requirePaidPlan}
+                  />
+                </div>
+
+                <div
+                  className={`xl:col-span-5 ${
+                    mobilePane === 'list' ? 'hidden xl:block' : 'block'
+                  }`}
+                >
+                  {hasApiKey ? (
+                    <div className="xl:sticky xl:top-20 xl:h-[calc(100vh-11rem)] min-h-[520px]">
+                      <LeadMapPanel
+                        leads={filteredLeads}
+                        selectedLeadId={selectedLeadId}
+                        notesMap={notesMap}
+                        onSelectLead={(lead) => setSelectedLeadId(lead.id)}
+                        onClearSelection={() => setSelectedLeadId(null)}
+                        onOpenDrawer={openLeadDrawer}
+                        center={mapCenter}
+                        zoom={mapZoom}
+                        fitBoundsTrigger={fitBoundsTrigger}
+                        onScanBounds={handleScanBounds}
+                        isScanning={isScanning}
+                        hasUnlimitedPlan={hasUnlimitedPlan}
+                        canShowDiscoveryFeatures={hasDiscoveryAccess}
+                      />
+                    </div>
+                  ) : (
+                    <div className="h-[380px] sm:h-[520px] bg-white border border-slate-200 rounded-xl flex items-center justify-center p-6 text-sm text-slate-500">
+                      Configure a Google Maps API key to render the live map.
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </main>
+
+        {/* Quiet Compliance & Attribution Footer + Keyboard Shortcuts Hint */}
+        <footer className="px-4 sm:px-6 py-3 border-t border-slate-200 bg-white text-xs text-slate-500 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <span>
+            Business data provided by Google Maps Platform. Review{' '}
+            <a
+              href="https://cloud.google.com/maps-platform/terms?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline hover:text-slate-800"
+            >
+              Google Maps Platform Terms of Service
+            </a>{' '}
+            for permitted commercial and caching limits.
+          </span>
+          <span className="text-[11px] font-mono text-slate-400 hidden lg:inline">
+            Shortcuts: Esc Close · Ctrl+Enter Scan · Ctrl+S Save Lead · / Focus Search
+          </span>
+        </footer>
+      </div>
+
+      {/* Keyboard Shortcut Feedback Toast */}
+      {shortcutNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 px-3.5 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg border border-slate-700"
+        >
+          {shortcutNotice}
+        </div>
+      )}
+
+      {/* Slide-over Inspector & Pitch Drawer */}
+      <LeadDetailDrawer
+        lead={drawerLead}
+        userId={user?.uid}
+        agency={agencyProfile}
+        tracker={drawerLead ? notesMap[drawerLead.id] : undefined}
+        hasUnlimitedPlan={hasUnlimitedPlan}
+        canShowDiscoveryFeatures={hasDiscoveryAccess}
+        onRequireUpgrade={requirePaidPlan}
+        onClose={() => setDrawerLeadId(null)}
+        onUpdateTracker={handleUpdateTracker}
+        onLogInteraction={handleLogInteraction}
+        onMarkConverted={handleMarkConverted}
+        onOpenAgencySettings={(tab) => openAgencyModal(tab ?? 'identity')}
+        onScanLeadSocials={handleScanLeadSocials}
+      />
+
+      {/* Agency Offer & Outreach APIs Modal */}
+      <AgencySettingsModal
+        isOpen={settingsModalOpen}
+        agency={agencyProfile}
+        initialTab={settingsTab}
+        hasUnlimitedPlan={hasUnlimitedPlan}
+        onRequireUpgrade={requirePaidPlan}
+        onSave={(next) => {
+          if (
+            !requirePaidPlan(
+              'Saving Agency Profile & Outreach API integrations requires a paid plan (₹99/week or ₹199/month).'
+            )
+          ) {
+            return;
+          }
+          void saveAgencySettings(next);
+        }}
+        onClose={() => setSettingsModalOpen(false)}
+      />
+
+      {/* Paid Plan Upgrade Modal (₹99/1w, ₹199/1m) */}
+      <PricingModal
+        isOpen={pricingModalOpen}
+        initialTab={pricingInitialTab}
+        account={account}
+        hasUnlimitedPlan={hasUnlimitedPlan}
+        upgradeReason={upgradeReason}
+        freeSearchesRemaining={freeSearchesRemaining}
+        freeDailyLimit={freeDailyLimit}
+        nextResetAt={nextResetAt}
+        isAdmin={isAdmin}
+        paymentInfo={paymentInfo}
+        onSubmitUtr={submitUtrForVerification}
+        onRefreshStatus={refreshPaymentStatus}
+        onLoadAdminPayments={fetchAdminPayments}
+        onApproveUtr={adminApproveUtr}
+        onRejectUtr={adminRejectUtr}
+        onRevokePaidPlan={adminRevokePaidPlan}
+        onResetExhaustedLimits={adminResetExhaustedLimits}
+        onClose={() => {
+          setPricingModalOpen(false);
+          setPricingInitialTab('plans');
+          setUpgradeReason(null);
+        }}
+      />
+
+      {/* Deferred Sign-In Modal Triggered On Search */}
+      <AuthModal
+        isOpen={authModalOpen}
+        onSignIn={() => void signInWithGoogle()}
+        onClose={() => {
+          setAuthModalOpen(false);
+          pendingSearchRef.current = null;
+          pendingUpgradeReasonRef.current = null;
+          setPendingQueryLabel(null);
+        }}
+        authError={authError}
+        pendingQueryLabel={pendingQueryLabel}
+      />
+    </div>
+  );
+};
+
+export default function App() {
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const onQuota = () => setQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuota);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
+  }, []);
+
+  const hasApiKey = Boolean(GOOGLE_MAPS_API_KEY);
+
+  return (
+    <>
+      {quotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
+      {hasApiKey ? (
+        <APIProvider
+          apiKey={GOOGLE_MAPS_API_KEY}
+          libraries={['places', 'marker']}
+          language="en"
+          region="US"
+        >
+          <LeadAtlasWorkspace hasApiKey={true} />
+        </APIProvider>
+      ) : (
+        <LeadAtlasWorkspace hasApiKey={false} />
+      )}
+    </>
+  );
+}

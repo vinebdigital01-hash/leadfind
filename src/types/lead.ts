@@ -1,0 +1,230 @@
+export type GapCode =
+  | 'no_website'
+  | 'no_phone'
+  | 'no_hours'
+  | 'low_reviews'
+  | 'low_rating'
+  | 'few_photos';
+
+export interface DigitalGap {
+  code: GapCode;
+  label: string;
+  severity: 'high' | 'medium' | 'low';
+  pitchAngle: string;
+}
+
+export type LeadStatus =
+  | 'new'
+  | 'shortlisted'
+  | 'pitched'
+  | 'replied'
+  | 'booked';
+
+export type SmartRecipeId =
+  | 'all'
+  | 'no_website'
+  | 'gmb_weak'
+  | 'hot_web_leads'
+  | 'established_no_site'
+  | 'has_gaps'
+  | 'reputation_fix';
+
+export type WebsiteFilter = 'all' | 'no_website' | 'has_website';
+export type PhoneFilter = 'all' | 'has_phone' | 'no_phone';
+export type HoursFilter = 'all' | 'missing_hours' | 'has_hours';
+export type ReviewRangeFilter = 'all' | '0_10' | '10_50' | '50_plus';
+export type RatingRangeFilter = 'all' | 'under_4' | '4_plus' | 'unrated';
+export type PipelineFilter = 'all' | LeadStatus;
+
+export type PriorityTier = 'hot' | 'warm' | 'low';
+
+export interface ScoreFactor {
+  label: string;
+  points: number;
+}
+
+export type GmbStatus = 'optimized_gbp' | 'incomplete_gbp' | 'unclaimed_risk';
+
+export interface SocialLinks {
+  instagram: string | null;
+  facebook: string | null;
+  linkedin: string | null;
+  youtube: string | null;
+  x: string | null;
+}
+
+export interface SearchSourceLink {
+  title: string;
+  url: string;
+  engine: string;
+}
+
+export interface LinkedInDecisionMaker {
+  name: string;
+  role: string;
+  profileUrl: string;
+  headline?: string | null;
+  confidence: 'high' | 'medium';
+  sourceEngine?: string;
+}
+
+export interface SocialEnrichmentState {
+  status: 'idle' | 'loading' | 'done';
+  websiteReachable?: boolean;
+  ownerName?: string | null;
+  ownerRole?: string | null;
+  ownerEmail?: string | null;
+  discoveredWebsite?: string | null;
+  discoveredPhotoUri?: string | null;
+  linkedinCompanyUrl?: string | null;
+  linkedinProfiles?: LinkedInDecisionMaker[];
+  email: string | null;
+  emails: string[];
+  socials: SocialLinks;
+  searchSources?: SearchSourceLink[];
+}
+
+export interface SearchFiltersState {
+  radiusMeters: number;
+  minRating: number | null;
+  openNow: boolean;
+  strictCategory: boolean;
+  rankPreference: 'RELEVANCE' | 'DISTANCE';
+  priceLevels: google.maps.places.PriceLevelString[];
+  includeServiceArea: boolean;
+  appendResults: boolean;
+  includeMultiSearchEngines: boolean;
+}
+
+export interface AuditFiltersState {
+  recipe: SmartRecipeId;
+  onlyHotProspects: boolean;
+  textFilter: string;
+  website: WebsiteFilter;
+  phone: PhoneFilter;
+  hours: HoursFilter;
+  reviews: ReviewRangeFilter;
+  ratingRange: RatingRangeFilter;
+  pipeline: PipelineFilter;
+}
+
+export type PitchChannel = 'whatsapp' | 'email' | 'call';
+
+export type PitchServiceFocus =
+  | 'auto'
+  | 'website'
+  | 'gmb'
+  | 'social'
+  | 'ads'
+  | 'reviews'
+  | 'automation'
+  | 'retainer';
+
+export interface PhotoAttributionItem {
+  displayName: string;
+  uri: string | null;
+}
+
+export interface BusinessLead {
+  id: string;
+  name: string;
+  category: string;
+  formattedAddress: string;
+  shortAddress: string;
+  lat: number | null;
+  lng: number | null;
+  isServiceAreaOnly: boolean;
+  businessStatus: string | null;
+  websiteUri: string | null;
+  nationalPhone: string | null;
+  internationalPhone: string | null;
+  rating: number | null;
+  userRatingCount: number;
+  hasOpeningHours: boolean;
+  weekdayDescriptions: string[];
+  photosCount: number;
+  previewPhotoUri: string | null;
+  photoUris?: string[];
+  previewPhotoAttributions: PhotoAttributionItem[];
+  googleMapsUri: string | null;
+  placeAttributions: string[];
+  gaps: DigitalGap[];
+  hasWebsite: boolean;
+  opportunityTier: 'prime_web' | 'profile_gap' | 'complete';
+  opportunityLabel: string;
+  gmbStatus: GmbStatus;
+  gmbStatusLabel: string;
+  gmbMissingChecks: string[];
+  discoverySource?: string;
+  bingMapsUri?: string | null;
+  socialEnrichment?: SocialEnrichmentState;
+  discoveredAt: string;
+}
+
+export type EmailProviderType = 'mailto' | 'resend' | 'custom_webhook';
+export type WhatsAppProviderType = 'wa_link' | 'meta_cloud' | 'custom_webhook';
+
+export interface AgencyProfile {
+  agencyName: string;
+  senderName: string;
+  offerSummary: string;
+  portfolioUrl: string;
+  emailProvider: EmailProviderType;
+  resendApiKey: string;
+  resendFromEmail: string;
+  resendReplyTo: string;
+  emailWebhookUrl: string;
+  emailWebhookToken: string;
+  whatsappProvider: WhatsAppProviderType;
+  whatsappPhoneNumberId: string;
+  whatsappAccessToken: string;
+  whatsappWebhookUrl: string;
+  whatsappWebhookToken: string;
+}
+
+export type LeadInteractionType =
+  | 'email'
+  | 'whatsapp'
+  | 'call'
+  | 'note'
+  | 'status_change'
+  | 'social_scan';
+
+export interface LeadInteraction {
+  id: string;
+  type: LeadInteractionType;
+  summary: string;
+  timestamp: string;
+}
+
+export interface LeadNotesState {
+  status: LeadStatus;
+  notes: string;
+  customEmail?: string;
+  ownerName?: string;
+  ownerEmail?: string;
+  outreachCount?: number;
+  lastContactedAt?: string | null;
+  convertedAt?: string | null;
+  interactions?: LeadInteraction[];
+  updatedAt: string;
+}
+
+export interface SearchPreset {
+  id: string;
+  label: string;
+  query: string;
+  includedType?: string;
+}
+
+export type UserPlanType = 'free' | 'weekly_99' | 'monthly_199';
+
+export interface UserAccountState {
+  uid: string;
+  email: string;
+  displayName: string;
+  freeSearchesUsed: number;
+  plan: UserPlanType;
+  planExpiresAt: string | null;
+  lastPaymentRef: string | null;
+}

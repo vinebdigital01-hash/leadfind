@@ -1,0 +1,160 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidUserDoc(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'freeSearchesUsed', 'plan', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'freeSearchesUsed', 'plan', 'planExpiresAt', 'lastPaymentRef', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 && data.uid == userId
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.freeSearchesUsed is int && data.freeSearchesUsed >= 0 && data.freeSearchesUsed <= 3
+        && data.plan in ['free', 'weekly_99', 'monthly_199']
+        && (!('planExpiresAt' in data) || data.planExpiresAt == null || (data.planExpiresAt is string && data.planExpiresAt.size() <= 50))
+        && (!('lastPaymentRef' in data) || data.lastPaymentRef == null || (data.lastPaymentRef is string && data.lastPaymentRef.size() <= 120));
+    }
+
+    function isValidAgencySettings(data, userId) {
+      return data.keys().hasAll(['ownerUid', 'agencyName', 'senderName', 'offerSummary', 'emailProvider', 'whatsappProvider', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerUid', 'agencyName', 'senderName', 'offerSummary', 'portfolioUrl',
+          'emailProvider', 'resendApiKey', 'resendFromEmail', 'resendReplyTo', 'emailWebhookUrl', 'emailWebhookToken',
+          'whatsappProvider', 'whatsappPhoneNumberId', 'whatsappAccessToken', 'whatsappWebhookUrl', 'whatsappWebhookToken',
+          'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid.size() <= 128 && data.ownerUid == userId
+        && data.agencyName is string && data.agencyName.size() <= 160
+        && data.senderName is string && data.senderName.size() <= 120
+        && data.offerSummary is string && data.offerSummary.size() <= 300
+        && (!('portfolioUrl' in data) || (data.portfolioUrl is string && data.portfolioUrl.size() <= 300))
+        && data.emailProvider in ['mailto', 'resend', 'custom_webhook']
+        && (!('resendApiKey' in data) || (data.resendApiKey is string && data.resendApiKey.size() <= 200))
+        && (!('resendFromEmail' in data) || (data.resendFromEmail is string && data.resendFromEmail.size() <= 200))
+        && (!('resendReplyTo' in data) || (data.resendReplyTo is string && data.resendReplyTo.size() <= 200))
+        && (!('emailWebhookUrl' in data) || (data.emailWebhookUrl is string && data.emailWebhookUrl.size() <= 400))
+        && (!('emailWebhookToken' in data) || (data.emailWebhookToken is string && data.emailWebhookToken.size() <= 300))
+        && data.whatsappProvider in ['wa_link', 'meta_cloud', 'custom_webhook']
+        && (!('whatsappPhoneNumberId' in data) || (data.whatsappPhoneNumberId is string && data.whatsappPhoneNumberId.size() <= 100))
+        && (!('whatsappAccessToken' in data) || (data.whatsappAccessToken is string && data.whatsappAccessToken.size() <= 400))
+        && (!('whatsappWebhookUrl' in data) || (data.whatsappWebhookUrl is string && data.whatsappWebhookUrl.size() <= 400))
+        && (!('whatsappWebhookToken' in data) || (data.whatsappWebhookToken is string && data.whatsappWebhookToken.size() <= 300));
+    }
+
+    function isValidLeadRecord(data, userId, leadId) {
+      return data.keys().hasAll(['ownerUid', 'id', 'name', 'status', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerUid', 'id', 'name', 'category', 'formattedAddress', 'shortAddress',
+          'lat', 'lng', 'isServiceAreaOnly', 'businessStatus', 'websiteUri',
+          'nationalPhone', 'internationalPhone', 'rating', 'userRatingCount',
+          'hasOpeningHours', 'photosCount', 'googleMapsUri', 'hasWebsite',
+          'opportunityTier', 'opportunityLabel', 'discoveredAt',
+          'discoveredEmail', 'ownerName', 'ownerEmail', 'discoverySource',
+          'socialLinks', 'gmbStatus', 'gmbStatusLabel',
+          'outreachCount', 'lastContactedAt', 'convertedAt', 'interactions',
+          'status', 'notes', 'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid.size() <= 128 && data.ownerUid == userId
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128 && data.id == leadId
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 200
+        && data.status in ['new', 'shortlisted', 'pitched', 'replied', 'booked']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
+        && (!('discoveredEmail' in data) || data.discoveredEmail == null || (data.discoveredEmail is string && data.discoveredEmail.size() <= 200))
+        && (!('ownerName' in data) || data.ownerName == null || (data.ownerName is string && data.ownerName.size() <= 120))
+        && (!('ownerEmail' in data) || data.ownerEmail == null || (data.ownerEmail is string && data.ownerEmail.size() <= 200))
+        && (!('discoverySource' in data) || data.discoverySource == null || (data.discoverySource is string && data.discoverySource.size() <= 60))
+        && (!('outreachCount' in data) || (data.outreachCount is int && data.outreachCount >= 0 && data.outreachCount <= 10000))
+        && (!('lastContactedAt' in data) || data.lastContactedAt == null || (data.lastContactedAt is string && data.lastContactedAt.size() <= 50))
+        && (!('convertedAt' in data) || data.convertedAt == null || (data.convertedAt is string && data.convertedAt.size() <= 50))
+        && (!('interactions' in data) || (data.interactions is list && data.interactions.size() <= 50 && (data.interactions.size() == 0 || data.interactions[0] is map)))
+        && (!('category' in data) || (data.category is string && data.category.size() <= 120))
+        && (!('formattedAddress' in data) || (data.formattedAddress is string && data.formattedAddress.size() <= 300))
+        && (!('shortAddress' in data) || (data.shortAddress is string && data.shortAddress.size() <= 300))
+        && (!('websiteUri' in data) || data.websiteUri == null || (data.websiteUri is string && data.websiteUri.size() <= 500))
+        && (!('nationalPhone' in data) || data.nationalPhone == null || (data.nationalPhone is string && data.nationalPhone.size() <= 60))
+        && (!('internationalPhone' in data) || data.internationalPhone == null || (data.internationalPhone is string && data.internationalPhone.size() <= 60))
+        && (!('googleMapsUri' in data) || data.googleMapsUri == null || (data.googleMapsUri is string && data.googleMapsUri.size() <= 500))
+        && (!('opportunityTier' in data) || data.opportunityTier in ['prime_web', 'profile_gap', 'complete'])
+        && (!('opportunityLabel' in data) || (data.opportunityLabel is string && data.opportunityLabel.size() <= 100));
+    }
+
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId)
+        && isValidUserDoc(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().freeSearchesUsed == 0
+        && incoming().plan == 'free'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidUserDoc(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['freeSearchesUsed', 'updatedAt'])
+            && incoming().freeSearchesUsed == existing().freeSearchesUsed + 1
+            && existing().freeSearchesUsed < 3
+          ) || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'planExpiresAt', 'lastPaymentRef', 'updatedAt'])
+            && incoming().plan == 'free'
+            && incoming().planExpiresAt == null
+            && incoming().lastPaymentRef == null
+          )
+        );
+      allow delete: if false;
+
+      match /settings/{settingId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(settingId);
+        allow list: if false;
+        allow create: if isVerifiedOwner(userId) && isValidId(settingId) && settingId == 'agency'
+          && isValidAgencySettings(incoming(), userId) && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(userId) && isValidId(settingId) && settingId == 'agency'
+          && isValidAgencySettings(incoming(), userId) && incoming().updatedAt == request.time;
+        allow delete: if isVerifiedOwner(userId) && isValidId(settingId);
+      }
+
+      match /leads/{leadId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(leadId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerUid == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) && isValidId(leadId)
+          && isValidLeadRecord(incoming(), userId, leadId) && incoming().updatedAt == request.time;
+        allow update: if isVerifiedOwner(userId) && isValidId(leadId)
+          && isValidLeadRecord(incoming(), userId, leadId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time;
+        allow delete: if isVerifiedOwner(userId) && isValidId(leadId);
+      }
+    }
+  }
+}

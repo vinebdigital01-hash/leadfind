@@ -1,0 +1,1197 @@
+import {
+  AgencyProfile,
+  AuditFiltersState,
+  BusinessLead,
+  DigitalGap,
+  GmbStatus,
+  LeadNotesState,
+  PitchChannel,
+  PitchServiceFocus,
+  SearchFiltersState,
+  SearchPreset,
+  SearchSourceLink,
+  SocialEnrichmentState,
+} from '../types/lead';
+
+export const SEARCH_PRESETS: SearchPreset[] = [
+  { id: 'dentist', label: 'Dental Clinics', query: 'dental clinic', includedType: 'dentist' },
+  { id: 'doctor', label: 'Doctors & Clinics', query: 'medical clinic', includedType: 'doctor' },
+  { id: 'restaurant', label: 'Restaurants', query: 'restaurant', includedType: 'restaurant' },
+  { id: 'bakery', label: 'Bakeries & Cafes', query: 'bakery cafe', includedType: 'bakery' },
+  { id: 'salon', label: 'Salons & Spas', query: 'beauty salon', includedType: 'beauty_salon' },
+  { id: 'gym', label: 'Gyms & Fitness', query: 'gym fitness center', includedType: 'gym' },
+  { id: 'real_estate', label: 'Real Estate', query: 'real estate agency', includedType: 'real_estate_agency' },
+  { id: 'lawyer', label: 'Law Firms', query: 'law firm', includedType: 'lawyer' },
+  { id: 'accounting', label: 'Accountants & Tax', query: 'accounting firm', includedType: 'accounting' },
+  { id: 'auto_repair', label: 'Auto Repair', query: 'car repair', includedType: 'car_repair' },
+  { id: 'plumber', label: 'Plumbers', query: 'plumber', includedType: 'plumber' },
+  { id: 'electrician', label: 'Electricians', query: 'electrician', includedType: 'electrician' },
+  { id: 'roofing', label: 'Roofing Contractors', query: 'roofing contractor', includedType: 'roofing_contractor' },
+  { id: 'vet', label: 'Vet & Pet Care', query: 'veterinary care', includedType: 'veterinary_care' },
+  { id: 'lodging', label: 'Hotels & Stays', query: 'hotel', includedType: 'lodging' },
+  { id: 'pharmacy', label: 'Pharmacies', query: 'pharmacy', includedType: 'pharmacy' },
+  { id: 'clothing', label: 'Boutiques & Apparel', query: 'clothing store', includedType: 'clothing_store' },
+  { id: 'florist', label: 'Florists & Events', query: 'florist', includedType: 'florist' },
+];
+
+export const AGENCY_PITCH_SERVICES: {
+  id: PitchServiceFocus;
+  label: string;
+  shortDesc: string;
+}[] = [
+  {
+    id: 'auto',
+    label: 'Smart Auto-Match (By Top Gap)',
+    shortDesc: 'Automatically pitches website or GMB fixes based on audit gaps',
+  },
+  {
+    id: 'website',
+    label: 'Website Design & Landing Page',
+    shortDesc: 'Mobile-first website + booking/lead capture page',
+  },
+  {
+    id: 'gmb',
+    label: 'Google Business Profile (GMB) & Local SEO',
+    shortDesc: 'Claim, verify, optimize hours/photos & rank in Maps top 3',
+  },
+  {
+    id: 'social',
+    label: 'Social Media & Reels Management',
+    shortDesc: 'Instagram, Facebook & short-form local content growth',
+  },
+  {
+    id: 'ads',
+    label: 'Meta & Google Performance Ads',
+    shortDesc: 'Done-for-you local lead generation & call campaigns',
+  },
+  {
+    id: 'reviews',
+    label: 'Reviews & Reputation Management',
+    shortDesc: 'Automated 5-star Google review generation & reply handling',
+  },
+  {
+    id: 'automation',
+    label: 'WhatsApp & CRM Booking Automation',
+    shortDesc: 'Instant WhatsApp lead replies, reminders & appointment bots',
+  },
+  {
+    id: 'retainer',
+    label: 'Full-Stack Agency Growth Retainer',
+    shortDesc: 'Website + GMB SEO + Social Media + Paid Ads bundle',
+  },
+];
+
+export const DEFAULT_SEARCH_FILTERS: SearchFiltersState = {
+  radiusMeters: 10000,
+  minRating: null,
+  openNow: false,
+  strictCategory: false,
+  rankPreference: 'RELEVANCE',
+  priceLevels: [],
+  includeServiceArea: false,
+  appendResults: false,
+  includeMultiSearchEngines: true,
+};
+
+export const DEFAULT_AUDIT_FILTERS: AuditFiltersState = {
+  recipe: 'all',
+  onlyHotProspects: false,
+  textFilter: '',
+  website: 'all',
+  phone: 'all',
+  hours: 'all',
+  reviews: 'all',
+  ratingRange: 'all',
+  pipeline: 'all',
+};
+
+export const DEFAULT_AGENCY_PROFILE: AgencyProfile = {
+  agencyName: 'Northstar Digital Studio',
+  senderName: 'Alex Rivera',
+  offerSummary: 'high-converting websites, Google Business Profile SEO & social media growth',
+  portfolioUrl: '',
+  emailProvider: 'mailto',
+  resendApiKey: '',
+  resendFromEmail: '',
+  resendReplyTo: '',
+  emailWebhookUrl: '',
+  emailWebhookToken: '',
+  whatsappProvider: 'wa_link',
+  whatsappPhoneNumberId: '',
+  whatsappAccessToken: '',
+  whatsappWebhookUrl: '',
+  whatsappWebhookToken: '',
+};
+
+export function auditPlaceToLead(place: google.maps.places.Place): BusinessLead | null {
+  if (!place.id) {
+    return null;
+  }
+
+  const lat = place.location ? place.location.lat() : null;
+  const lng = place.location ? place.location.lng() : null;
+  const isServiceAreaOnly = lat === null || lng === null;
+  const websiteUri = place.websiteURI || null;
+  const nationalPhone = place.nationalPhoneNumber || null;
+  const internationalPhone = place.internationalPhoneNumber || null;
+  const rating = typeof place.rating === 'number' ? place.rating : null;
+  const userRatingCount =
+    typeof place.userRatingCount === 'number' ? place.userRatingCount : 0;
+  const weekdayDescriptions = place.regularOpeningHours?.weekdayDescriptions ?? [];
+  const hasOpeningHours = Boolean(
+    place.regularOpeningHours &&
+      ((place.regularOpeningHours.periods && place.regularOpeningHours.periods.length > 0) ||
+        weekdayDescriptions.length > 0)
+  );
+  const photos = place.photos ?? [];
+  const photosCount = photos.length;
+
+  let previewPhotoUri: string | null = null;
+  const photoUris: string[] = [];
+  let previewPhotoAttributions: { displayName: string; uri: string | null }[] = [];
+  if (photos.length > 0) {
+    for (const p of photos.slice(0, 5)) {
+      try {
+        const uri = p.getURI({ maxWidth: 640, maxHeight: 420 });
+        if (uri) photoUris.push(uri);
+      } catch {
+        // Ignore individual photo URI failure
+      }
+    }
+    previewPhotoUri = photoUris[0] ?? null;
+    previewPhotoAttributions = (photos[0].authorAttributions ?? []).map((attr) => ({
+      displayName: attr.displayName || 'Google Maps Contributor',
+      uri: attr.uri || null,
+    }));
+  }
+
+  const gaps: DigitalGap[] = [];
+  const gmbMissingChecks: string[] = [];
+  const hasPhone = Boolean(nationalPhone || internationalPhone);
+  let gbpMissingWeight = 0;
+
+  if (!websiteUri) {
+    gaps.push({
+      code: 'no_website',
+      label: 'No Website',
+      severity: 'high',
+      pitchAngle: 'Missing an official website link on Google Maps, losing high-intent searchers.',
+    });
+  }
+
+  if (!hasPhone) {
+    gaps.push({
+      code: 'no_phone',
+      label: 'No Phone',
+      severity: 'high',
+      pitchAngle: 'No public phone number listed for instant customer inquiries or bookings.',
+    });
+    gmbMissingChecks.push('Phone contact missing on GBP');
+    gbpMissingWeight += 2;
+  }
+
+  if (!hasOpeningHours) {
+    gaps.push({
+      code: 'no_hours',
+      label: 'No Hours',
+      severity: 'medium',
+      pitchAngle: 'Opening hours are missing, causing potential walk-in drop-off.',
+    });
+    gmbMissingChecks.push('Business hours not configured');
+    gbpMissingWeight += 1;
+  }
+
+  if (userRatingCount < 15) {
+    gaps.push({
+      code: 'low_reviews',
+      label: `${userRatingCount} Reviews`,
+      severity: 'medium',
+      pitchAngle: `Only ${userRatingCount} Google reviews compared to top local competitors.`,
+    });
+    if (userRatingCount < 5) {
+      gmbMissingChecks.push('Very low GBP review signals (<5)');
+      gbpMissingWeight += 1;
+    }
+  }
+
+  if (rating !== null && rating < 4.0) {
+    gaps.push({
+      code: 'low_rating',
+      label: `${rating.toFixed(1)} Rating`,
+      severity: 'medium',
+      pitchAngle: `Average rating (${rating.toFixed(1)}) is below the 4.0 trust threshold.`,
+    });
+    if (rating < 3.8) {
+      gmbMissingChecks.push('Low average rating (<3.8★)');
+      gbpMissingWeight += 1;
+    }
+  }
+
+  if (photosCount < 3) {
+    gaps.push({
+      code: 'few_photos',
+      label: photosCount === 0 ? 'No Photos' : `${photosCount} Photo${photosCount === 1 ? '' : 's'}`,
+      severity: 'low',
+      pitchAngle: 'Minimal storefront/service photos on their Google Business Profile.',
+    });
+    if (photosCount === 0) {
+      gmbMissingChecks.push('Zero listing photos uploaded');
+      gbpMissingWeight += 2;
+    }
+  }
+
+  const hasWebsite = Boolean(websiteUri);
+  if (!hasWebsite && gbpMissingWeight > 0) {
+    gmbMissingChecks.push('Website not linked to GBP');
+    gbpMissingWeight += 1;
+  }
+
+  const opportunityTier = !hasWebsite
+    ? 'prime_web'
+    : gaps.length > 0
+      ? 'profile_gap'
+      : 'complete';
+
+  const opportunityLabel = !hasWebsite
+    ? 'No Website'
+    : gaps.length > 0
+      ? `${gaps.length} Profile Gap${gaps.length > 1 ? 's' : ''}`
+      : 'Complete Profile';
+
+  let gmbStatus: GmbStatus = 'optimized_gbp';
+  let gmbStatusLabel = 'Optimized GMB';
+  if (
+    (!hasWebsite && !hasPhone) ||
+    (!hasPhone && !hasOpeningHours) ||
+    gbpMissingWeight >= 3
+  ) {
+    gmbStatus = 'unclaimed_risk';
+    gmbStatusLabel = 'Unclaimed / Weak GMB';
+  } else if (gbpMissingWeight >= 2) {
+    gmbStatus = 'incomplete_gbp';
+    gmbStatusLabel = 'Incomplete GMB';
+  }
+
+  const placeAttributions = (place.attributions ?? [])
+    .map((a) => a.provider || '')
+    .filter(Boolean);
+
+  return {
+    id: place.id,
+    name: place.displayName || 'Unnamed Business',
+    category:
+      place.primaryTypeDisplayName ||
+      formatPrimaryType(place.primaryType) ||
+      'Local Business',
+    formattedAddress:
+      place.formattedAddress ||
+      (isServiceAreaOnly ? 'Service-area business (no storefront)' : 'Address unavailable'),
+    shortAddress:
+      place.shortFormattedAddress ||
+      place.formattedAddress ||
+      (isServiceAreaOnly ? 'Service-area only' : 'Address unavailable'),
+    lat,
+    lng,
+    isServiceAreaOnly,
+    businessStatus: place.businessStatus || null,
+    websiteUri,
+    nationalPhone,
+    internationalPhone,
+    rating,
+    userRatingCount,
+    hasOpeningHours,
+    weekdayDescriptions,
+    photosCount,
+    previewPhotoUri,
+    photoUris,
+    previewPhotoAttributions,
+    googleMapsUri: place.googleMapsURI || null,
+    placeAttributions,
+    gaps,
+    hasWebsite,
+    opportunityTier,
+    opportunityLabel,
+    gmbStatus,
+    gmbStatusLabel,
+    gmbMissingChecks,
+    discoverySource: 'Google Maps',
+    bingMapsUri: `https://www.bing.com/maps?q=${encodeURIComponent(
+      `${place.displayName || ''} ${place.shortFormattedAddress || place.formattedAddress || ''}`.trim()
+    )}`,
+    socialEnrichment: {
+      status: 'idle',
+      ownerName: null,
+      ownerRole: null,
+      ownerEmail: null,
+      discoveredWebsite: null,
+      email: null,
+      emails: [],
+      socials: {
+        instagram: null,
+        facebook: null,
+        linkedin: null,
+        youtube: null,
+        x: null,
+      },
+      searchSources: [],
+    },
+    discoveredAt: new Date().toISOString(),
+  };
+}
+
+export async function enrichLeadWebsiteSocials(params: {
+  uid?: string | null;
+  websiteUri?: string | null;
+  businessName?: string;
+  category?: string;
+  address?: string;
+}): Promise<SocialEnrichmentState> {
+  try {
+    const res = await fetch('/api/enrich/social', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...params,
+        tzOffsetMinutes: new Date().getTimezoneOffset(),
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      websiteReachable?: boolean;
+      ownerName?: string | null;
+      ownerRole?: string | null;
+      ownerEmail?: string | null;
+      discoveredWebsite?: string | null;
+      discoveredPhotoUri?: string | null;
+      linkedinCompanyUrl?: string | null;
+      linkedinProfiles?: SocialEnrichmentState['linkedinProfiles'];
+      email?: string | null;
+      emails?: string[];
+      socials?: {
+        instagram?: string | null;
+        facebook?: string | null;
+        linkedin?: string | null;
+        youtube?: string | null;
+        x?: string | null;
+      };
+      searchSources?: SearchSourceLink[];
+    };
+    return {
+      status: 'done',
+      websiteReachable: Boolean(data.websiteReachable),
+      ownerName: data.ownerName ?? null,
+      ownerRole: data.ownerRole ?? null,
+      ownerEmail: data.ownerEmail ?? null,
+      discoveredWebsite: data.discoveredWebsite ?? null,
+      discoveredPhotoUri: data.discoveredPhotoUri ?? null,
+      linkedinCompanyUrl: data.linkedinCompanyUrl ?? null,
+      linkedinProfiles: Array.isArray(data.linkedinProfiles)
+        ? data.linkedinProfiles
+        : [],
+      email: data.ownerEmail ?? data.email ?? null,
+      emails: data.emails ?? [],
+      socials: {
+        instagram: data.socials?.instagram ?? null,
+        facebook: data.socials?.facebook ?? null,
+        linkedin: data.socials?.linkedin ?? null,
+        youtube: data.socials?.youtube ?? null,
+        x: data.socials?.x ?? null,
+      },
+      searchSources: data.searchSources ?? [],
+    };
+  } catch {
+    return {
+      status: 'done',
+      websiteReachable: false,
+      ownerName: null,
+      ownerRole: null,
+      ownerEmail: null,
+      discoveredWebsite: null,
+      discoveredPhotoUri: null,
+      linkedinCompanyUrl: null,
+      linkedinProfiles: [],
+      email: null,
+      emails: [],
+      socials: {
+        instagram: null,
+        facebook: null,
+        linkedin: null,
+        youtube: null,
+        x: null,
+      },
+      searchSources: [],
+    };
+  }
+}
+
+export async function searchMultiEngineBusinesses(params: {
+  uid?: string;
+  searchToken?: string;
+  query: string;
+  locationLabel?: string;
+  lat?: number | null;
+  lng?: number | null;
+}): Promise<BusinessLead[]> {
+  try {
+    const res = await fetch('/api/search/multi-engine', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      ok?: boolean;
+      leads?: {
+        id: string;
+        name: string;
+        category: string;
+        formattedAddress: string;
+        shortAddress: string;
+        lat: number | null;
+        lng: number | null;
+        phone: string | null;
+        websiteUri: string | null;
+        rating: number | null;
+        userRatingCount: number;
+        ownerName: string | null;
+        ownerEmail: string | null;
+        emails: string[];
+        sourceEngine: string;
+        bingMapsUri: string | null;
+        sourceUrl: string | null;
+      }[];
+    };
+    if (!data.ok || !Array.isArray(data.leads)) return [];
+
+    return data.leads.map((item) => {
+      const hasWebsite = Boolean(item.websiteUri);
+      const hasPhone = Boolean(item.phone);
+      const gaps: DigitalGap[] = [];
+      const gmbMissingChecks: string[] = [];
+
+      if (!hasWebsite) {
+        gaps.push({
+          code: 'no_website',
+          label: 'No Website',
+          severity: 'high',
+          pitchAngle:
+            'No official website found across Bing, Google Web, or local directories.',
+        });
+      }
+      if (!hasPhone) {
+        gaps.push({
+          code: 'no_phone',
+          label: 'No Phone',
+          severity: 'high',
+          pitchAngle: 'No phone number listed across web directories.',
+        });
+      }
+      if (item.userRatingCount < 15) {
+        gaps.push({
+          code: 'low_reviews',
+          label: `${item.userRatingCount} Reviews`,
+          severity: 'medium',
+          pitchAngle: 'Low review volume on public search profiles.',
+        });
+      }
+
+      let gmbStatus: GmbStatus = 'optimized_gbp';
+      let gmbStatusLabel = 'Web / Directory Listed';
+
+      if (!hasWebsite && !hasPhone) {
+        gmbStatus = 'unclaimed_risk';
+        gmbStatusLabel = 'Unclaimed / Weak GMB';
+        gmbMissingChecks.push(
+          'Missing both official website and public phone number',
+          'Not surfaced in top Google Maps results (verify GBP)'
+        );
+      } else if (!hasWebsite || !hasPhone) {
+        gmbStatus = 'incomplete_gbp';
+        gmbStatusLabel = 'Needs GMB Check (Bing/Web)';
+        gmbMissingChecks.push(
+          !hasWebsite
+            ? 'Website missing across web search directories'
+            : 'Phone number missing across web directories',
+          'Not surfaced in top Google Maps results (verify GBP)'
+        );
+      }
+
+      const opportunityTier = !hasWebsite
+        ? 'prime_web'
+        : gaps.length > 0
+          ? 'profile_gap'
+          : 'complete';
+
+      const opportunityLabel = !hasWebsite
+        ? 'No Website'
+        : `${gaps.length} Profile Gap${gaps.length === 1 ? '' : 's'}`;
+
+      return {
+        id: item.id,
+        name: item.name,
+        category: item.category || 'Local Business',
+        formattedAddress: item.formattedAddress,
+        shortAddress: item.shortAddress,
+        lat: item.lat,
+        lng: item.lng,
+        isServiceAreaOnly: item.lat === null || item.lng === null,
+        businessStatus: 'OPERATIONAL',
+        websiteUri: item.websiteUri,
+        nationalPhone: item.phone,
+        internationalPhone: item.phone,
+        rating: item.rating,
+        userRatingCount: item.userRatingCount || 0,
+        hasOpeningHours: false,
+        weekdayDescriptions: [],
+        photosCount: 0,
+        previewPhotoUri: null,
+        previewPhotoAttributions: [],
+        googleMapsUri: null,
+        placeAttributions: [item.sourceEngine],
+        gaps,
+        hasWebsite,
+        opportunityTier,
+        opportunityLabel,
+        gmbStatus,
+        gmbStatusLabel,
+        gmbMissingChecks,
+        discoverySource: item.sourceEngine,
+        bingMapsUri: item.bingMapsUri,
+        socialEnrichment:
+          item.ownerName || item.ownerEmail || item.emails.length > 0
+            ? {
+                status: 'done',
+                websiteReachable: hasWebsite,
+                ownerName: item.ownerName,
+                ownerRole: item.ownerName ? 'Owner / Founder' : null,
+                ownerEmail: item.ownerEmail,
+                discoveredWebsite: item.websiteUri,
+                email: item.ownerEmail || item.emails[0] || null,
+                emails: item.emails,
+                socials: {
+                  instagram: null,
+                  facebook: null,
+                  linkedin: null,
+                  youtube: null,
+                  x: null,
+                },
+                searchSources: item.sourceUrl
+                  ? [
+                      {
+                        title: `${item.name} (${item.sourceEngine})`,
+                        url: item.sourceUrl,
+                        engine: item.sourceEngine,
+                      },
+                    ]
+                  : [],
+              }
+            : {
+                status: 'idle',
+                ownerName: null,
+                ownerRole: null,
+                ownerEmail: null,
+                discoveredWebsite: null,
+                email: null,
+                emails: [],
+                socials: {
+                  instagram: null,
+                  facebook: null,
+                  linkedin: null,
+                  youtube: null,
+                  x: null,
+                },
+                searchSources: item.sourceUrl
+                  ? [
+                      {
+                        title: `${item.name} (${item.sourceEngine})`,
+                        url: item.sourceUrl,
+                        engine: item.sourceEngine,
+                      },
+                    ]
+                  : [],
+              },
+        discoveredAt: new Date().toISOString(),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function mergeMultiEngineLeads(
+  googleLeads: BusinessLead[],
+  multiLeads: BusinessLead[]
+): BusinessLead[] {
+  const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normPhone = (s: string | null) =>
+    (s || '').replace(/[^\d]/g, '').slice(-10);
+
+  const merged = googleLeads.map((gl) => ({ ...gl }));
+
+  for (const ml of multiLeads) {
+    const mlName = normName(ml.name);
+    const mlPhone = normPhone(ml.nationalPhone || ml.internationalPhone);
+    const matchIdx = merged.findIndex((g) => {
+      if (normName(g.name) === mlName) return true;
+      const gPhone = normPhone(g.nationalPhone || g.internationalPhone);
+      return Boolean(mlPhone && mlPhone.length >= 7 && gPhone === mlPhone);
+    });
+
+    if (matchIdx >= 0) {
+      const target = merged[matchIdx];
+      const existingEnrich = target.socialEnrichment;
+      const incomingEnrich = ml.socialEnrichment;
+      const combinedEmails = Array.from(
+        new Set([
+          ...(existingEnrich?.emails ?? []),
+          ...(incomingEnrich?.emails ?? []),
+        ])
+      );
+      merged[matchIdx] = {
+        ...target,
+        discoverySource: 'Google Maps + Bing/Web',
+        bingMapsUri: target.bingMapsUri || ml.bingMapsUri,
+        socialEnrichment: {
+          status:
+            existingEnrich?.status === 'done' || incomingEnrich?.status === 'done'
+              ? 'done'
+              : 'idle',
+          websiteReachable:
+            existingEnrich?.websiteReachable ?? incomingEnrich?.websiteReachable,
+          ownerName: existingEnrich?.ownerName || incomingEnrich?.ownerName || null,
+          ownerRole: existingEnrich?.ownerRole || incomingEnrich?.ownerRole || null,
+          ownerEmail:
+            existingEnrich?.ownerEmail || incomingEnrich?.ownerEmail || null,
+          discoveredWebsite:
+            existingEnrich?.discoveredWebsite ||
+            incomingEnrich?.discoveredWebsite ||
+            null,
+          email:
+            existingEnrich?.email ||
+            incomingEnrich?.email ||
+            combinedEmails[0] ||
+            null,
+          emails: combinedEmails,
+          socials: existingEnrich?.socials ?? {
+            instagram: null,
+            facebook: null,
+            linkedin: null,
+            youtube: null,
+            x: null,
+          },
+          searchSources: [
+            ...(existingEnrich?.searchSources ?? []),
+            ...(incomingEnrich?.searchSources ?? []),
+          ],
+        },
+      };
+    } else {
+      merged.push(ml);
+    }
+  }
+
+  return merged;
+}
+
+export function calculateLeadScore(lead: {
+  hasWebsite: boolean;
+  nationalPhone: string | null;
+  internationalPhone: string | null;
+  hasOpeningHours: boolean;
+  photosCount: number;
+  rating: number | null;
+  userRatingCount: number;
+}): {
+  score: number;
+  tier: 'hot' | 'warm' | 'low';
+  tierLabel: string;
+  breakdown: { label: string; points: number }[];
+} {
+  const breakdown: { label: string; points: number }[] = [];
+
+  if (!lead.hasWebsite) {
+    breakdown.push({ label: 'Missing Website', points: 45 });
+  }
+
+  if (!lead.nationalPhone && !lead.internationalPhone) {
+    breakdown.push({ label: 'Missing Phone Contact', points: 15 });
+  }
+
+  if (!lead.hasOpeningHours) {
+    breakdown.push({ label: 'Missing Opening Hours', points: 10 });
+  }
+
+  if (lead.photosCount < 3) {
+    breakdown.push({ label: 'Minimal Profile Photos (<3)', points: 5 });
+  }
+
+  if (lead.rating !== null && lead.rating < 4.0) {
+    breakdown.push({ label: `Low Rating (${lead.rating.toFixed(1)}★)`, points: 15 });
+  } else if (!lead.hasWebsite && lead.rating !== null && lead.rating >= 4.0) {
+    breakdown.push({
+      label: `Strong Reputation w/ No Site (${lead.rating.toFixed(1)}★)`,
+      points: 10,
+    });
+  }
+
+  if (lead.userRatingCount < 15) {
+    breakdown.push({
+      label: `Low Review Volume (${lead.userRatingCount})`,
+      points: 10,
+    });
+  }
+
+  const rawScore = breakdown.reduce((sum, item) => sum + item.points, 0);
+  const score = Math.min(100, rawScore);
+
+  const tier: 'hot' | 'warm' | 'low' =
+    score >= 65 ? 'hot' : score >= 35 ? 'warm' : 'low';
+  const tierLabel =
+    tier === 'hot'
+      ? 'Hot Prospect'
+      : tier === 'warm'
+        ? 'Warm Lead'
+        : 'Low Priority';
+
+  return { score, tier, tierLabel, breakdown };
+}
+
+export function applyAuditFilters(
+  leads: BusinessLead[],
+  filters: AuditFiltersState,
+  notesMap: Record<string, LeadNotesState>
+): BusinessLead[] {
+  const needle = filters.textFilter.trim().toLowerCase();
+
+  return leads.filter((lead) => {
+    const hasPhone = Boolean(lead.nationalPhone || lead.internationalPhone);
+    const status = notesMap[lead.id]?.status ?? 'new';
+
+    // Smart recipe filter
+    if (filters.recipe === 'no_website' && lead.hasWebsite) return false;
+    if (
+      filters.recipe === 'gmb_weak' &&
+      lead.gmbStatus === 'optimized_gbp'
+    ) {
+      return false;
+    }
+    if (filters.recipe === 'hot_web_leads' && (lead.hasWebsite || !hasPhone)) {
+      return false;
+    }
+    if (
+      filters.recipe === 'established_no_site' &&
+      (lead.hasWebsite || lead.userRatingCount < 15)
+    ) {
+      return false;
+    }
+    if (filters.recipe === 'has_gaps' && lead.gaps.length === 0) return false;
+    if (
+      filters.recipe === 'reputation_fix' &&
+      !((lead.rating !== null && lead.rating < 4.0) || lead.userRatingCount < 15)
+    ) {
+      return false;
+    }
+
+    if (filters.onlyHotProspects && calculateLeadScore(lead).score <= 80) {
+      return false;
+    }
+
+    // Precision filters
+    if (filters.website === 'no_website' && lead.hasWebsite) return false;
+    if (filters.website === 'has_website' && !lead.hasWebsite) return false;
+
+    if (filters.phone === 'has_phone' && !hasPhone) return false;
+    if (filters.phone === 'no_phone' && hasPhone) return false;
+
+    if (filters.hours === 'missing_hours' && lead.hasOpeningHours) return false;
+    if (filters.hours === 'has_hours' && !lead.hasOpeningHours) return false;
+
+    if (filters.reviews === '0_10' && lead.userRatingCount > 10) return false;
+    if (
+      filters.reviews === '10_50' &&
+      (lead.userRatingCount < 10 || lead.userRatingCount > 50)
+    ) {
+      return false;
+    }
+    if (filters.reviews === '50_plus' && lead.userRatingCount < 50) return false;
+
+    if (filters.ratingRange === 'under_4') {
+      if (lead.rating === null || lead.rating >= 4.0) return false;
+    } else if (filters.ratingRange === '4_plus') {
+      if (lead.rating === null || lead.rating < 4.0) return false;
+    } else if (filters.ratingRange === 'unrated') {
+      if (lead.rating !== null) return false;
+    }
+
+    // Exact CRM Status filter (New, Shortlisted, Pitched, Replied, Booked)
+    if (filters.pipeline !== 'all' && status !== filters.pipeline) {
+      return false;
+    }
+
+    if (needle) {
+      const hay = [
+        lead.name,
+        lead.category,
+        lead.formattedAddress,
+        lead.nationalPhone ?? '',
+        lead.websiteUri ?? '',
+        lead.socialEnrichment?.email ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+
+    return true;
+  });
+}
+
+export function countActiveAuditFilters(filters: AuditFiltersState): number {
+  let count = 0;
+  if (filters.recipe !== 'all') count++;
+  if (filters.onlyHotProspects) count++;
+  if (filters.textFilter.trim()) count++;
+  if (filters.website !== 'all') count++;
+  if (filters.phone !== 'all') count++;
+  if (filters.hours !== 'all') count++;
+  if (filters.reviews !== 'all') count++;
+  if (filters.ratingRange !== 'all') count++;
+  if (filters.pipeline !== 'all') count++;
+  return count;
+}
+
+export function countActiveSearchFilters(filters: SearchFiltersState): number {
+  let count = 0;
+  if (filters.minRating !== null) count++;
+  if (filters.openNow) count++;
+  if (filters.strictCategory) count++;
+  if (filters.rankPreference !== 'RELEVANCE') count++;
+  if (filters.priceLevels.length > 0) count++;
+  if (filters.includeServiceArea) count++;
+  return count;
+}
+
+function formatPrimaryType(primaryType: string | null | undefined): string {
+  if (!primaryType) return '';
+  return primaryType
+    .split('_')
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
+export function buildPitchCopy(
+  lead: BusinessLead,
+  channel: PitchChannel,
+  agency: AgencyProfile,
+  serviceFocus: PitchServiceFocus = 'auto',
+  ownerNameOverride?: string | null
+): { subject?: string; body: string } {
+  const missingWebsite = !lead.hasWebsite;
+  const activeOwnerName = (
+    ownerNameOverride ||
+    lead.socialEnrichment?.ownerName ||
+    ''
+  ).trim();
+  const ownerFirstName = activeOwnerName
+    ? activeOwnerName.split(/\s+/)[0]
+    : '';
+  const socials = lead.socialEnrichment?.socials;
+  const missingSocials: string[] = [];
+  if (!socials?.instagram) missingSocials.push('Instagram');
+  if (!socials?.facebook) missingSocials.push('Facebook');
+  if (!socials?.linkedin) missingSocials.push('LinkedIn');
+
+  const resolvedFocus: PitchServiceFocus =
+    serviceFocus === 'auto'
+      ? missingWebsite
+        ? 'website'
+        : lead.gmbStatus !== 'optimized_gbp'
+          ? 'gmb'
+          : (lead.rating !== null && lead.rating < 4.0) || lead.userRatingCount < 15
+            ? 'reviews'
+            : missingSocials.length >= 2
+              ? 'social'
+              : 'retainer'
+      : serviceFocus;
+
+  const ratingSnippet =
+    lead.rating !== null
+      ? `your ${lead.rating.toFixed(1)}-star reputation (${lead.userRatingCount} reviews)`
+      : 'your local presence';
+
+  const secondaryGaps = lead.gaps
+    .filter((g) => g.code !== 'no_website')
+    .slice(0, 2)
+    .map((g) => g.label.toLowerCase());
+
+  const portfolioLine = agency.portfolioUrl
+    ? `Recent work: ${agency.portfolioUrl}`
+    : '';
+
+  const serviceAngles: Record<
+    Exclude<PitchServiceFocus, 'auto'>,
+    {
+      subject: string;
+      observation: string;
+      offer: string;
+      cta: string;
+    }
+  > = {
+    website: {
+      subject: missingWebsite
+        ? `Quick question about ${lead.name}'s website & Google Maps listing`
+        : `Website conversion ideas for ${lead.name}`,
+      observation: missingWebsite
+        ? `I noticed on Google Maps that ${lead.name} doesn't have an official website linked yet${
+            secondaryGaps.length > 0 ? ` (and is missing ${secondaryGaps.join(' & ')})` : ''
+          }.`
+        : `I checked ${lead.name}'s website & Google profile and saw quick ways to capture more mobile visitors and direct bookings.`,
+      offer: `We build fast, mobile-ready websites with built-in WhatsApp/call booking tailored for ${lead.category.toLowerCase()} businesses, usually launched within 7 days.`,
+      cta: `Would you be open to seeing a free 1-page homepage mockup we put together for ${lead.name}?`,
+    },
+    gmb: {
+      subject: `Google Business Profile audit for ${lead.name}`,
+      observation: `I audited ${lead.name}'s Google Business Profile (${lead.gmbStatusLabel}) and noticed ${
+        lead.gmbMissingChecks.length > 0
+          ? lead.gmbMissingChecks.slice(0, 3).join(', ').toLowerCase()
+          : 'opportunities to rank higher in local Google Maps searches'
+      }.`,
+      offer: `We optimize Google Business Profiles (categories, verified hours, photos, Q&A, and local SEO) so nearby customers searching on Maps call you first instead of competitors.`,
+      cta: `Can I send over a 3-point checklist showing what to fix on ${lead.name}'s Google profile this week?`,
+    },
+    social: {
+      subject: `Instagram & local social growth idea for ${lead.name}`,
+      observation:
+        missingSocials.length > 0
+          ? `While auditing ${lead.name}, I noticed you don't have active ${missingSocials.join(' / ')} links visible on your web/Maps presence yet.`
+          : `While checking ${lead.name}'s online presence, I saw huge untapped demand for local Reels & social proof in your area.`,
+      offer: `We manage monthly Reels, local brand creatives, and social content calendars tailored for ${lead.category.toLowerCase()} businesses so local buyers trust you before they even walk in.`,
+      cta: `Would you like me to share 3 content ideas tailored specifically for ${lead.name}?`,
+    },
+    ads: {
+      subject: `More local leads for ${lead.name} (Meta & Google Ads)`,
+      observation: `${lead.name} already has ${ratingSnippet}, which makes you a prime candidate to scale local inbound calls with targeted ads.`,
+      offer: `We run hyper-local Meta (Instagram/Facebook) & Google Search ads that send qualified inquiries directly to your phone/WhatsApp, focused strictly on ROI and booked customers.`,
+      cta: `Open to a quick 5-minute breakdown of what local lead cost looks like in your area?`,
+    },
+    reviews: {
+      subject: `Helping ${lead.name} boost Google reviews & 5-star trust`,
+      observation: `I spotted ${lead.name} on Google Maps (${
+        lead.rating !== null ? `${lead.rating.toFixed(1)}★, ` : ''
+      }${lead.userRatingCount} reviews). Boosting recent 5-star reviews is the fastest lever to outrank nearby competitors.`,
+      offer: `We set up an automated WhatsApp/SMS review feedback flow that turns happy customers into steady 5-star Google reviews while catching negative feedback privately.`,
+      cta: `Can I share how this review link system works for ${lead.category.toLowerCase()} businesses?`,
+    },
+    automation: {
+      subject: `WhatsApp instant-reply & booking setup for ${lead.name}`,
+      observation: `Many ${lead.category.toLowerCase()} businesses lose 30–40% of inquiries simply when staff are busy and can't reply on WhatsApp or missed calls right away.`,
+      offer: `We set up automated WhatsApp greeting menus, instant service pricing replies, and appointment reminders so every lead gets answered in under 10 seconds.`,
+      cta: `Want to test a 60-second live demo of how it feels for a customer messaging ${lead.name}?`,
+    },
+    retainer: {
+      subject: `All-in-one digital growth plan for ${lead.name}`,
+      observation: `I ran a full digital audit on ${lead.name} across Google Business Profile, website presence, and social channels. You have strong local demand with clear room to capture more bookings.`,
+      offer: `We act as your complete growth partner (${agency.offerSummary}), combining Website, Google Maps SEO, Social Media, and Lead-Gen Ads under one predictable plan.`,
+      cta: `Can I send over a custom 1-page audit & growth roadmap for ${lead.name}?`,
+    },
+  };
+
+  const angle = serviceAngles[resolvedFocus as Exclude<PitchServiceFocus, 'auto'>];
+  const greetingName = ownerFirstName ? ownerFirstName : `${lead.name} team`;
+  const emailGreetingName = ownerFirstName ? ownerFirstName : `${lead.name} Team`;
+
+  if (channel === 'whatsapp') {
+    return {
+      body: [
+        `Hi ${greetingName},`,
+        ``,
+        `I'm ${agency.senderName} from ${agency.agencyName}. Came across ${lead.name} while researching ${lead.category.toLowerCase()} businesses nearby, and I loved ${ratingSnippet}.`,
+        ``,
+        angle.observation,
+        ``,
+        angle.offer,
+        portfolioLine,
+        angle.cta,
+      ]
+        .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+        .join('\n'),
+    };
+  }
+
+  if (channel === 'email') {
+    return {
+      subject: angle.subject,
+      body: [
+        `Hi ${emailGreetingName},`,
+        ``,
+        `I'm ${agency.senderName} at ${agency.agencyName}. While reviewing ${lead.category.toLowerCase()} businesses in your area, ${lead.name} caught my attention with ${ratingSnippet}.`,
+        ``,
+        angle.observation,
+        ``,
+        angle.offer,
+        portfolioLine ? `\n${portfolioLine}` : '',
+        ``,
+        angle.cta,
+        ``,
+        `Best regards,`,
+        `${agency.senderName}`,
+        `${agency.agencyName}`,
+      ]
+        .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+        .join('\n'),
+    };
+  }
+
+  return {
+    body: [
+      `OPENER:`,
+      ownerFirstName
+        ? `"Hi ${ownerFirstName}, is this the ${lead.socialEnrichment?.ownerRole || 'owner'} at ${lead.name}? Hey, this is ${agency.senderName} calling from ${agency.agencyName}."`
+        : `"Hi, is this the owner or manager at ${lead.name}? Hey, this is ${agency.senderName} calling from ${agency.agencyName}."`,
+      ``,
+      `HOOK (15 sec):`,
+      `"I was just reviewing ${lead.category.toLowerCase()} businesses in your area on Google Maps and noticed ${ratingSnippet}."`,
+      ``,
+      `DIAGNOSIS:`,
+      `"${angle.observation}"`,
+      ``,
+      `PITCH & CTA:`,
+      `"${angle.offer} ${angle.cta}"`,
+    ].join('\n'),
+  };
+}
+
+export function sanitizePhoneForWhatsApp(phone: string | null): string | null {
+  if (!phone) return null;
+  const digits = phone.replace(/[^\d]/g, '');
+  if (digits.length < 7) return null;
+  return digits;
+}
+
+export function isQuotaError(err: unknown): boolean {
+  const text =
+    err instanceof Error
+      ? `${err.name} ${err.message}`
+      : typeof err === 'string'
+        ? err
+        : JSON.stringify(err ?? '');
+  return (
+    text.includes('RESOURCE_EXHAUSTED') ||
+    text.includes('OVER_QUERY_LIMIT') ||
+    text.includes('QuotaExceededError') ||
+    text.includes('OverQuotaMapError') ||
+    text.includes('429')
+  );
+}
+
+function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+  const str = value === null || value === undefined ? '' : String(value);
+  if (str.includes('"') || str.includes(',') || str.includes('\n') || str.includes('\r')) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function exportLeadsToCsv(
+  leads: BusinessLead[],
+  notesMap: Record<string, LeadNotesState>,
+  filename = 'leadfind-prospects.csv'
+): void {
+  const headers = [
+    'Business Name',
+    'Category',
+    'Discovery Engine',
+    'Priority Score (0-100)',
+    'Priority Tier',
+    'GMB Profile Status',
+    'Website Status',
+    'Website URL',
+    'Owner / Decision Maker',
+    'Owner Email',
+    'All Discovered Emails',
+    'Instagram',
+    'Facebook',
+    'LinkedIn',
+    'YouTube',
+    'X (Twitter)',
+    'Missing Signals',
+    'Phone (National)',
+    'Phone (International)',
+    'Rating',
+    'Review Count',
+    'Opening Hours Listed',
+    'Photos Count',
+    'CRM Status',
+    'Notes',
+    'Full Address',
+    'Google Maps URL',
+    'Bing Maps URL',
+    'Place ID',
+    'Latitude',
+    'Longitude',
+  ];
+
+  const rows = leads.map((lead) => {
+    const tracker = notesMap[lead.id];
+    const missingSignals = lead.gaps.map((g) => g.label).join(' | ');
+    const leadScore = calculateLeadScore(lead);
+    const ownerName =
+      tracker?.ownerName || lead.socialEnrichment?.ownerName || '';
+    const ownerEmail =
+      tracker?.ownerEmail ||
+      lead.socialEnrichment?.ownerEmail ||
+      tracker?.customEmail ||
+      lead.socialEnrichment?.email ||
+      '';
+    const allEmails = (lead.socialEnrichment?.emails ?? []).join(' | ');
+    const socials = lead.socialEnrichment?.socials;
+    return [
+      lead.name,
+      lead.category,
+      lead.discoverySource || 'Google Maps',
+      leadScore.score,
+      leadScore.tierLabel,
+      lead.gmbStatusLabel,
+      lead.hasWebsite ? 'Has Website' : 'NO WEBSITE',
+      lead.websiteUri ?? lead.socialEnrichment?.discoveredWebsite ?? '',
+      ownerName,
+      ownerEmail,
+      allEmails || ownerEmail,
+      socials?.instagram ?? '',
+      socials?.facebook ?? '',
+      socials?.linkedin ?? '',
+      socials?.youtube ?? '',
+      socials?.x ?? '',
+      missingSignals || 'None',
+      lead.nationalPhone ?? '',
+      lead.internationalPhone ?? '',
+      lead.rating !== null ? lead.rating.toFixed(1) : '',
+      lead.userRatingCount,
+      lead.hasOpeningHours ? 'Yes' : 'No',
+      lead.photosCount,
+      tracker?.status ?? 'new',
+      tracker?.notes ?? '',
+      lead.formattedAddress,
+      lead.googleMapsUri ?? '',
+      lead.bingMapsUri ?? '',
+      lead.id,
+      lead.lat !== null ? lead.lat.toFixed(6) : '',
+      lead.lng !== null ? lead.lng.toFixed(6) : '',
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
+
+  const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
