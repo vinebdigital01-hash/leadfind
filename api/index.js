@@ -1,0 +1,3174 @@
+// apiApp.ts
+import express from "express";
+import os from "os";
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
+import { fileURLToPath } from "url";
+import dotenv from "dotenv";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+
+// linkedinDiscovery.ts
+var EXECUTIVE_ROLE_KEYWORDS = [
+  "founder",
+  "co-founder",
+  "cofounder",
+  "owner",
+  "proprietor",
+  "ceo",
+  "chief executive",
+  "managing director",
+  "director",
+  "principal",
+  "partner",
+  "president",
+  "chair",
+  "dentist",
+  "doctor",
+  "physician",
+  "practitioner",
+  "head of",
+  "general manager",
+  "manager"
+];
+function extractCityHint(address) {
+  if (!address) return "";
+  const parts = address.split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.length >= 3) {
+    return parts[parts.length - 3] || parts[0] || "";
+  }
+  if (parts.length === 2) {
+    return parts[0] || "";
+  }
+  return "";
+}
+function normalizeLinkedInUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.hostname.toLowerCase().includes("linkedin.com")) return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    if (!cleanPath.toLowerCase().startsWith("/in/") && !cleanPath.toLowerCase().startsWith("/company/")) {
+      return null;
+    }
+    return `https://www.linkedin.com${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+function cleanPersonName(raw) {
+  return raw.replace(/\s*\|.*$/, "").replace(/^(?:LinkedIn\s*[-–:]\s*)/i, "").replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
+}
+function isLikelyPersonName(name) {
+  if (!name || name.length < 4 || name.length > 55) return false;
+  if (/linkedin|sign up|log in|directory|jobs|top \d+|profiles/i.test(name)) {
+    return false;
+  }
+  const words = name.split(/\s+/).filter(Boolean);
+  return words.length >= 2 && words.length <= 4;
+}
+function parseLinkedInSearchHit(hit, businessName) {
+  const normalizedUrl = normalizeLinkedInUrl(hit.url);
+  if (!normalizedUrl || !normalizedUrl.includes("/in/")) return null;
+  const withoutBrand = hit.title.replace(/\s*\|\s*LinkedIn.*$/i, "").trim();
+  const segments = withoutBrand.split(/\s+[-–|]\s+/).map((s) => s.trim()).filter(Boolean);
+  let rawName = segments[0] || "";
+  const commaParts = rawName.split(",");
+  const candidateName = cleanPersonName(commaParts[0] || rawName);
+  if (!isLikelyPersonName(candidateName)) return null;
+  let role = "Decision Maker";
+  if (segments.length >= 2) {
+    role = segments.slice(1).join(" \xB7 ").slice(0, 90);
+  } else if (commaParts.length > 1) {
+    role = commaParts.slice(1).join(", ").trim().slice(0, 90);
+  }
+  const combinedText = `${hit.title} ${hit.snippet}`.toLowerCase();
+  const hasExecutiveRole = EXECUTIVE_ROLE_KEYWORDS.some(
+    (kw) => combinedText.includes(kw)
+  );
+  const bizTokens = businessName.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((t) => t.length >= 3 && !["the", "and", "llc", "inc", "ltd", "pvt"].includes(t));
+  const matchesBusiness = bizTokens.length === 0 || bizTokens.some((tok) => combinedText.includes(tok));
+  if (!matchesBusiness && !hasExecutiveRole) {
+    return null;
+  }
+  return {
+    name: candidateName,
+    role: role || (hasExecutiveRole ? "Owner / Executive" : "Decision Maker"),
+    profileUrl: normalizedUrl,
+    headline: hit.snippet ? hit.snippet.slice(0, 180) : null,
+    confidence: matchesBusiness && hasExecutiveRole ? "high" : "medium",
+    sourceEngine: "LinkedIn Profile Search"
+  };
+}
+async function discoverLinkedInDecisionMakers(params) {
+  const cleanBiz = params.businessName.trim();
+  const cityHint = extractCityHint(params.address);
+  const categoryHint = params.category?.trim() || "";
+  const executiveQuery = `site:linkedin.com/in "${cleanBiz}" (Founder OR Owner OR CEO OR "Managing Director" OR Principal OR Partner)`;
+  const localRoleQuery = `site:linkedin.com/in "${cleanBiz}" ${cityHint || categoryHint} (Director OR President OR Owner OR Dentist OR Doctor OR Manager)`.trim();
+  const companyQuery = `site:linkedin.com/company "${cleanBiz}" ${cityHint}`.trim();
+  const searchQueriesUsed = [executiveQuery, localRoleQuery, companyQuery];
+  const candidatesByUrl = /* @__PURE__ */ new Map();
+  const sourcesMap = /* @__PURE__ */ new Map();
+  let companyLinkedInUrl = null;
+  let quotaLimited = false;
+  const ingestHit = (hit) => {
+    const normalized = normalizeLinkedInUrl(hit.url);
+    if (!normalized) return;
+    if (normalized.includes("/company/")) {
+      if (!companyLinkedInUrl) {
+        companyLinkedInUrl = normalized;
+      }
+      sourcesMap.set(normalized, {
+        title: hit.title || `${cleanBiz} LinkedIn Company`,
+        url: normalized,
+        engine: "LinkedIn Company"
+      });
+      return;
+    }
+    const parsed = parseLinkedInSearchHit(hit, cleanBiz);
+    if (!parsed) return;
+    const existing = candidatesByUrl.get(parsed.profileUrl);
+    if (!existing || existing.confidence === "medium" && parsed.confidence === "high") {
+      candidatesByUrl.set(parsed.profileUrl, parsed);
+    }
+    sourcesMap.set(parsed.profileUrl, {
+      title: `${parsed.name} \u2014 ${parsed.role}`,
+      url: parsed.profileUrl,
+      engine: "LinkedIn Profile Search"
+    });
+  };
+  const ddgTask = async () => {
+    const [execRes, roleRes, compRes] = await Promise.all([
+      params.searchDdg(executiveQuery).catch(() => ({ results: [] })),
+      params.searchDdg(localRoleQuery).catch(() => ({ results: [] })),
+      params.searchDdg(companyQuery).catch(() => ({ results: [] }))
+    ]);
+    execRes.results.forEach(
+      (r) => ingestHit({ ...r, queryUsed: executiveQuery })
+    );
+    roleRes.results.forEach(
+      (r) => ingestHit({ ...r, queryUsed: localRoleQuery })
+    );
+    compRes.results.forEach(
+      (r) => ingestHit({ ...r, queryUsed: companyQuery })
+    );
+  };
+  const geminiLinkedInTask = async () => {
+    if (!params.ai || !params.canUseGeminiSearch) return;
+    try {
+      const prompt = `Perform a targeted LinkedIn decision-maker search using Google Search patterns like:
+- site:linkedin.com/in "${cleanBiz}" (Founder OR Owner OR CEO OR "Managing Director" OR Principal OR Partner)
+- site:linkedin.com/company "${cleanBiz}" ${cityHint}
+Business: ${cleanBiz}
+Category: ${categoryHint || "Local Business"}
+Location: ${params.address || cityHint || "Local"}
+Domain: ${params.websiteDomain || "None"}
+
+Return ONLY valid JSON with real LinkedIn URLs verified from search results:
+{
+  "companyLinkedInUrl": string | null,
+  "profiles": [
+    {
+      "name": string,
+      "role": string,
+      "profileUrl": string,
+      "headline": string | null
+    }
+  ]
+}
+Rules: Never invent LinkedIn URLs or names. Only include linkedin.com/in/ or linkedin.com/company/ URLs found in search results.`;
+      const gRes = await params.ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: prompt,
+        config: {
+          tools: [{ googleSearch: {} }]
+        }
+      });
+      const rawText = (gRes.text ?? "").replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+      const start = rawText.indexOf("{");
+      const end = rawText.lastIndexOf("}");
+      if (start !== -1 && end > start) {
+        try {
+          const parsed = JSON.parse(rawText.slice(start, end + 1));
+          if (parsed.companyLinkedInUrl) {
+            const normComp = normalizeLinkedInUrl(parsed.companyLinkedInUrl);
+            if (normComp && normComp.includes("/company/")) {
+              companyLinkedInUrl = normComp;
+            }
+          }
+          if (Array.isArray(parsed.profiles)) {
+            for (const p of parsed.profiles) {
+              if (!p?.profileUrl || !p?.name) continue;
+              const normProf = normalizeLinkedInUrl(p.profileUrl);
+              if (!normProf || !normProf.includes("/in/")) continue;
+              const cleanName = cleanPersonName(p.name);
+              if (!isLikelyPersonName(cleanName)) continue;
+              const roleStr = (p.role || "Decision Maker").trim().slice(0, 90);
+              const isExec = EXECUTIVE_ROLE_KEYWORDS.some(
+                (kw) => roleStr.toLowerCase().includes(kw)
+              );
+              const existing = candidatesByUrl.get(normProf);
+              if (!existing || isExec) {
+                candidatesByUrl.set(normProf, {
+                  name: cleanName,
+                  role: roleStr,
+                  profileUrl: normProf,
+                  headline: p.headline ? String(p.headline).slice(0, 180) : null,
+                  confidence: isExec ? "high" : "medium",
+                  sourceEngine: "LinkedIn + Google Search"
+                });
+                sourcesMap.set(normProf, {
+                  title: `${cleanName} \u2014 ${roleStr}`,
+                  url: normProf,
+                  engine: "LinkedIn + Google Search"
+                });
+              }
+            }
+          }
+        } catch {
+        }
+      }
+      const chunks = gRes.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      for (const chunk of chunks) {
+        const uri = chunk?.web?.uri;
+        const title = chunk?.web?.title;
+        if (uri && uri.toLowerCase().includes("linkedin.com")) {
+          ingestHit({
+            title: title || cleanBiz,
+            url: uri,
+            snippet: cleanBiz,
+            queryUsed: executiveQuery
+          });
+        }
+      }
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err ?? "");
+      if (text.includes("429") || text.includes("RESOURCE_EXHAUSTED")) {
+        quotaLimited = true;
+        params.onGeminiQuotaHit?.();
+      }
+    }
+  };
+  await Promise.all([ddgTask(), geminiLinkedInTask()]);
+  const profiles = Array.from(candidatesByUrl.values()).sort((a, b) => {
+    if (a.confidence !== b.confidence) {
+      return a.confidence === "high" ? -1 : 1;
+    }
+    const aExec = EXECUTIVE_ROLE_KEYWORDS.findIndex(
+      (kw) => a.role.toLowerCase().includes(kw)
+    );
+    const bExec = EXECUTIVE_ROLE_KEYWORDS.findIndex(
+      (kw) => b.role.toLowerCase().includes(kw)
+    );
+    const aRank = aExec === -1 ? 99 : aExec;
+    const bRank = bExec === -1 ? 99 : bExec;
+    return aRank - bRank;
+  }).slice(0, 4);
+  return {
+    primaryDecisionMaker: profiles[0] ?? null,
+    profiles,
+    companyLinkedInUrl,
+    searchQueriesUsed,
+    sources: Array.from(sourcesMap.values()),
+    quotaLimited
+  };
+}
+
+// apiApp.ts
+dotenv.config();
+var ai = process.env.GEMINI_API_KEY ? new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build"
+    }
+  }
+}) : null;
+var __dirname = typeof import.meta?.url === "string" && import.meta.url.startsWith("file:") ? path.dirname(fileURLToPath(import.meta.url)) : process.cwd();
+var IS_SERVERLESS = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY
+);
+var googleSearchCooldownUntil = 0;
+function isGeminiQuotaError(err) {
+  const msg = err instanceof Error ? `${err.name} ${err.message}` : typeof err === "string" ? err : JSON.stringify(err ?? "");
+  return msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota") || msg.includes("rate-limits");
+}
+function isPrivateOrLocalHostname(hostname) {
+  const lower = hostname.toLowerCase();
+  if (lower === "localhost" || lower === "127.0.0.1" || lower === "0.0.0.0" || lower === "::1" || lower.endsWith(".local") || lower.endsWith(".internal") || lower.endsWith(".localhost")) {
+    return true;
+  }
+  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (a === 10 || a === 127 || a === 0 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168) {
+      return true;
+    }
+  }
+  return false;
+}
+function validatePublicHttpUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (isPrivateOrLocalHostname(parsed.hostname)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+var BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+function isNoiseEmail(email) {
+  const lower = email.toLowerCase().trim();
+  return !lower.includes("@") || lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".gif") || lower.endsWith(".svg") || lower.endsWith(".webp") || lower.endsWith(".css") || lower.endsWith(".js") || lower.includes("sentry.io") || lower.includes("wixpress.com") || lower.includes("example.com") || lower.includes("yourdomain.com") || lower.includes("domain.com") || lower.includes("email.com") || lower.includes("duckduckgo.com") || lower.includes("w3.org") || lower.includes("schema.org") || lower.includes("noreply@") || lower.includes("no-reply@");
+}
+function scoreEmailLikelihood(email, ownerName) {
+  const local = email.split("@")[0]?.toLowerCase() ?? "";
+  let score = 10;
+  if (ownerName) {
+    const tokens = ownerName.toLowerCase().replace(/\b(dr|mr|ms|mrs|prof)\b\.?/g, "").split(/\s+/).filter((t) => t.length >= 3);
+    if (tokens.some((t) => local.includes(t))) {
+      score += 50;
+    }
+  }
+  const genericPrefixes = [
+    "info",
+    "contact",
+    "hello",
+    "support",
+    "admin",
+    "sales",
+    "office",
+    "help",
+    "care",
+    "appointments",
+    "booking",
+    "reception",
+    "frontdesk",
+    "enquiry",
+    "inquiry"
+  ];
+  if (genericPrefixes.some((g) => local === g || local.startsWith(`${g}.`))) {
+    score -= 5;
+  } else if (/^[a-z]+[._-]?[a-z]+$/.test(local)) {
+    score += 15;
+  }
+  return score;
+}
+function extractSocialsAndEmail(text) {
+  const socials = {
+    instagram: null,
+    facebook: null,
+    linkedin: null,
+    youtube: null,
+    x: null
+  };
+  const urlRegex = /https?:\/\/[^\s"'<>\\)]+/gi;
+  const matchedUrls = text.match(urlRegex) ?? [];
+  for (const raw of matchedUrls) {
+    const clean = raw.replace(/[),.;]+$/, "");
+    const lower = clean.toLowerCase();
+    if (!socials.instagram && lower.includes("instagram.com/") && !lower.includes("instagram.com/p/") && !lower.includes("instagram.com/reel/") && !lower.includes("instagram.com/share")) {
+      socials.instagram = clean;
+    } else if (!socials.facebook && (lower.includes("facebook.com/") || lower.includes("fb.com/")) && !lower.includes("sharer.php") && !lower.includes("/tr?") && !lower.includes("facebook.com/plugins")) {
+      socials.facebook = clean;
+    } else if (!socials.linkedin && lower.includes("linkedin.com/") && !lower.includes("linkedin.com/sharearticle")) {
+      socials.linkedin = clean;
+    } else if (!socials.youtube && (lower.includes("youtube.com/") || lower.includes("youtu.be/"))) {
+      socials.youtube = clean;
+    } else if (!socials.x && (lower.includes("twitter.com/") || lower.includes("x.com/")) && !lower.includes("/intent/") && !lower.includes("/share")) {
+      socials.x = clean;
+    }
+  }
+  const emailSet = {};
+  const mailtoMatches = text.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi) ?? [];
+  for (const m of mailtoMatches) {
+    const addr = m.replace(/^mailto:/i, "").toLowerCase().trim();
+    if (!isNoiseEmail(addr)) {
+      emailSet[addr] = true;
+    }
+  }
+  const genericEmails = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
+  for (const e of genericEmails) {
+    const lower = e.toLowerCase().trim();
+    if (!isNoiseEmail(lower)) {
+      emailSet[lower] = true;
+    }
+  }
+  return {
+    emails: Object.keys(emailSet).slice(0, 12),
+    socials
+  };
+}
+function extractPreviewImageFromHtml(html, baseUrl) {
+  const metaPatterns = [
+    /<meta[^>]+property=["']og:image(?::secure_url)?["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image(?::secure_url)?["']/i,
+    /<meta[^>]+name=["']twitter:image(?::src)?["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image(?::src)?["']/i
+  ];
+  for (const re of metaPatterns) {
+    const m = html.match(re);
+    const raw = m?.[1]?.trim();
+    if (raw) {
+      try {
+        const resolved = new URL(raw, baseUrl.origin).toString();
+        const valid = validatePublicHttpUrl(resolved);
+        if (valid && !valid.pathname.toLowerCase().endsWith(".svg")) {
+          return valid.toString();
+        }
+      } catch {
+      }
+    }
+  }
+  const ldImg = html.match(/"image"\s*:\s*"(https?:\/\/[^"]+)"/i);
+  if (ldImg?.[1]) {
+    const valid = validatePublicHttpUrl(ldImg[1].trim());
+    if (valid && !valid.pathname.toLowerCase().endsWith(".svg")) {
+      return valid.toString();
+    }
+  }
+  return null;
+}
+function extractOwnerCandidateFromHtml(html) {
+  const ldMatches = html.match(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? [];
+  for (const block of ldMatches) {
+    const inner = block.replace(/^<script[^>]*>/i, "").replace(/<\/script>$/i, "");
+    const founderMatch = inner.match(
+      /"(?:founder|author|physician|employee|director)"\s*:\s*\{[^}]*"name"\s*:\s*"([A-Z][a-zA-Z.'\s-]{2,45})"/i
+    );
+    if (founderMatch?.[1]) {
+      return {
+        ownerName: founderMatch[1].trim(),
+        ownerRole: "Founder / Principal"
+      };
+    }
+  }
+  const plainText = html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  const roleMatch = plainText.match(
+    /(?:Founded by|Owner|Founder|Managing Director|Chief Executive|Principal)\s*[:-]?\s*((?:Dr\.?\s+)?[A-Z][a-z]{1,18}\s+[A-Z][a-z]{1,22})/
+  );
+  if (roleMatch?.[1]) {
+    return {
+      ownerName: roleMatch[1].trim(),
+      ownerRole: "Owner / Founder"
+    };
+  }
+  const drMatch = plainText.match(
+    /(Dr\.?\s+[A-Z][a-z]{2,18}\s+[A-Z][a-z]{2,22})\s*(?:,?\s*(?:DDS|DMD|MD|Owner|Founder|Director))/
+  );
+  if (drMatch?.[1]) {
+    return {
+      ownerName: drMatch[1].trim(),
+      ownerRole: "Principal / Owner"
+    };
+  }
+  return { ownerName: null, ownerRole: null };
+}
+function discoverInternalContactUrls(baseUrl, html) {
+  const candidates = /* @__PURE__ */ new Set();
+  const hrefRegex = /href=["']([^"']+)["']/gi;
+  let match;
+  while ((match = hrefRegex.exec(html)) !== null) {
+    const href = match[1]?.trim();
+    if (!href || href.startsWith("#") || href.startsWith("mailto:") || href.startsWith("tel:")) {
+      continue;
+    }
+    const lower = href.toLowerCase();
+    if (lower.includes("contact") || lower.includes("about") || lower.includes("team") || lower.includes("doctor") || lower.includes("founder")) {
+      try {
+        const resolved = new URL(href, baseUrl.origin);
+        if (resolved.origin === baseUrl.origin && resolved.pathname !== baseUrl.pathname) {
+          candidates.add(resolved.toString());
+        }
+      } catch {
+      }
+    }
+    if (candidates.size >= 3) break;
+  }
+  if (candidates.size === 0) {
+    ["/contact", "/contact-us", "/about"].forEach((p) => {
+      candidates.add(new URL(p, baseUrl.origin).toString());
+    });
+  }
+  return Array.from(candidates).slice(0, 3);
+}
+async function fetchUrlWithTimeout(url, timeoutMs = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      signal: controller.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent": BROWSER_UA,
+        Accept: "text/html,application/xhtml+xml,application/json",
+        "Accept-Language": "en-US,en;q=0.9"
+      }
+    });
+    if (!res.ok) return "";
+    return (await res.text()).slice(0, 4e5);
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function decodeDdgHref(rawHref) {
+  try {
+    const full = rawHref.startsWith("//") ? `https:${rawHref}` : rawHref;
+    const u = new URL(full, "https://html.duckduckgo.com");
+    const uddg = u.searchParams.get("uddg");
+    if (uddg && uddg.startsWith("http")) return uddg;
+    if (full.startsWith("http")) return full;
+    return "";
+  } catch {
+    return "";
+  }
+}
+async function searchDuckDuckGoHtml(searchQuery) {
+  const html = await fetchUrlWithTimeout(
+    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(searchQuery)}`,
+    5500
+  );
+  if (!html) {
+    return {
+      results: [],
+      emails: [],
+      socials: { instagram: null, facebook: null, linkedin: null, youtube: null, x: null }
+    };
+  }
+  const results = [];
+  const blocks = html.split(/result__title/i).slice(1);
+  for (const block of blocks) {
+    if (results.length >= 8) break;
+    const linkMatch = block.match(
+      /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i
+    );
+    if (!linkMatch) continue;
+    const resolvedUrl = decodeDdgHref(linkMatch[1] || "");
+    const title = (linkMatch[2] || "").replace(/<[^>]+>/g, "").trim();
+    const snippetMatch = block.match(
+      /<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/i
+    );
+    const snippet = (snippetMatch?.[1] || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (resolvedUrl && title) {
+      results.push({ title, url: resolvedUrl, snippet });
+    }
+  }
+  const combinedText = results.map((r) => `${r.url} ${r.title} ${r.snippet}`).join("\n");
+  const extracted = extractSocialsAndEmail(combinedText);
+  return {
+    results,
+    emails: extracted.emails,
+    socials: extracted.socials
+  };
+}
+var DEFAULT_REDDIT_SUBREDDITS = [
+  "forhire",
+  "smallbusiness",
+  "entrepreneur",
+  "freelance_forhire",
+  "DesignJobs",
+  "SEO",
+  "marketing",
+  "IndiaStartups"
+];
+function decodeXmlEntities(raw) {
+  return raw.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&#x27;/gi, "'").replace(/&#x2f;/gi, "/").replace(/&apos;/g, "'").replace(/&nbsp;/g, " ").replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+    const n = Number.parseInt(hex, 16);
+    return Number.isFinite(n) && n >= 32 && n <= 126 ? String.fromCharCode(n) : " ";
+  }).replace(/&#(\d+);/g, (_m, code) => {
+    const n = Number(code);
+    return Number.isFinite(n) && n >= 32 && n <= 126 ? String.fromCharCode(n) : " ";
+  });
+}
+function stripHtmlTagsClean(html) {
+  return decodeXmlEntities(html).replace(/<!--[\s\S]*?-->/g, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(?:p|div|li|tr|h\d)>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+}
+function extractRedditExternalUrls(text) {
+  const urlRegex = /https?:\/\/[^\s"'<>\\)]+/gi;
+  const matches = text.match(urlRegex) ?? [];
+  const urls = [];
+  const seen = /* @__PURE__ */ new Set();
+  const ignoredHosts = [
+    "reddit.com",
+    "www.reddit.com",
+    "old.reddit.com",
+    "redd.it",
+    "i.redd.it",
+    "v.redd.it",
+    "preview.redd.it",
+    "imgur.com",
+    "i.imgur.com",
+    "giphy.com",
+    "tenor.com"
+  ];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[),.;]+$/, "");
+    const parsed = validatePublicHttpUrl(cleaned);
+    if (!parsed) continue;
+    const host = parsed.hostname.toLowerCase();
+    if (ignoredHosts.some((ig) => host === ig || host.endsWith(`.${ig}`))) {
+      continue;
+    }
+    const normalized = parsed.toString();
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      urls.push(normalized);
+    }
+    if (urls.length >= 4) break;
+  }
+  return urls;
+}
+function analyzeRedditPost(candidate) {
+  const title = candidate.title.trim();
+  const combined = `${title}
+${candidate.selftext}`;
+  const lower = combined.toLowerCase();
+  const titleExplicitlyForHire = /^\s*[\[(]?\s*(?:for\s*hire|offering|offer|seeking\s+work)\s*[\])]?/i.test(title) || /\[\s*(?:for\s*hire|offering|offer)\s*\]/i.test(title) || /^\s*seeking\s+work\b/i.test(lower);
+  const isJobRoundupTitle = /^(?:top\s+\d+|best\s+\d+|\d+\s+(?:best|top|highest\s+paying))\b.*\bjobs\b|\bhiring\s+trends\b/i.test(
+    title
+  );
+  const titleExplicitlyHiring = !titleExplicitlyForHire && !isJobRoundupTitle && (/\[\s*(?:hiring|task|job|gig)\s*\]/i.test(title) || /^\s*seeking\s+freelancer\b/i.test(title));
+  const isForHirePost = titleExplicitlyForHire || !titleExplicitlyHiring && /\b(i am available for hire|available for freelance|looking for work|looking for (?:a |an )?(?:job|role|position|internship|clients|projects)|hire me|my portfolio|dm me for rates|offering my services|accepting new clients|open to work|open for commissions|critique my portfolio|rate my portfolio|we are a digital (?:marketing|web|seo) agency)\b/i.test(
+    lower
+  );
+  const isCorporateJobBoard = !/\b(freelance|freelancer|contractor|agency|consultant|project[- ]based|website\s+redesign|shopify|wordpress|webflow|seo|google\s+ads|meta\s+ads|seeking\s+freelancer)\b/i.test(
+    lower
+  ) && (/^.+\bis\s+hiring\s+(?:a|an)\s+/i.test(title) || /^openings\s+at\b/i.test(title) || /\b(?:developer\s+advocate|partner\s+engineer|developer\s+success\s+engineer|software\s+development\s+apprentice|wo\/hbo-stage|senior\s+(?:php|java|backend|systems|staff)\s+(?:engineer|developer))\b/i.test(
+    lower
+  ));
+  const isInformationalOrNews = isJobRoundupTitle || isCorporateJobBoard || !titleExplicitlyHiring && (/^(?:top\s+\d+|best\s+\d+|\d+\s+(?:best|ways|tips|tools|reasons|steps|things|mistakes)|how\s+to\b|how\s+i\b|how\s+we\b|why\s+(?:you|we|most|your)\b|a\s+guide\s+to\b|ultimate\s+guide\b|complete\s+guide\b|tutorial\b|show\s+hn\b|launch\s+hn\b|ask\s+hn:\s*(?:how\s+do|what\s+do|why\s+do)|i\s+built\b|we\s+built\b|i\s+made\b|i\s+launched\b|i\s+created\b|case\s+study\b|weekly\s+roundup\b|newsletter\b|podcast\b|review:\s*|question\s+about\b)/i.test(
+    title
+  ) || /\b(interview questions|career advice|salary guide|job market|hiring trends|sre jobs|layoffs|algorithm update|google core update|critique my|roast my|rate my website|how much (?:do|should) (?:i|you) charge|how to get clients|how do i get clients|cold email script|freelance advice|check out our (?:app|tool|saas)|try my tool|give feedback on my|is rehosting)\b/i.test(
+    lower
+  ));
+  const hasBusinessNeedSignal = titleExplicitlyHiring || /\b(?:looking to hire|need to hire|want to hire|trying to hire|planning to hire|seeking\s+freelancer\b|seeking\s+(?:a|an)\s+(?:freelance|freelancer|agency|firm|company|consultant|expert|specialist|contractor|developer|dev|designer|marketer|seo|copywriter|web\s+designer|web\s+developer|partner)|looking for\s+(?:a|an|some)\s+(?:freelance|freelancer|agency|firm|company|consultant|expert|specialist|contractor|developer|dev|designer|marketer|seo|copywriter|web\s+designer|web\s+developer|shopify|wordpress|webflow|ppc|ads|video\s+editor|partner|quotes|recommendations)|(?:looking for|need)\s+someone\s+to\s+(?:build|create|design|redesign|develop|fix|set\s*up|manage|run|optimize|audit|market|promote|scale)|anyone recommend\s+(?:a|an)\s+(?:web|seo|marketing|ads|shopify|agency|freelancer|designer|developer)|can anyone recommend\s+(?:a|an)\s+(?:web|seo|marketing|ads|shopify|agency|freelancer|designer|developer)|recommendations for\s+(?:a|an)\s+(?:web|seo|marketing|ads|shopify|agency|developer|designer)|(?:i|we) need\s+(?:a|an)\s+(?:new\s+)?(?:website|web\s+designer|web\s+developer|landing page|redesign|revamp|shopify\s+store|e-?commerce\s+store|wordpress\s+site|seo\s+(?:agency|expert|consultant|person|help|audit)|google\s+ads\s+(?:agency|expert|manager)|meta\s+ads\s+(?:agency|expert|manager)|marketing\s+agency|branding\s+agency|freelancer|contractor|agency)|(?:i|we) need help\s+(?:setting up|fixing|improving|ranking|growing|redesigning|managing|building|launching)\s+(?:my|our)\s+(?:business|company|agency|website|site|seo|gmb|google business|google maps|ads|google ads|meta ads|shopify|store|funnel|marketing|leads)|redesign\s+(?:my|our)\s+website|rebuild\s+(?:my|our)\s+website|build\s+(?:my|our|us)\s+(?:a\s+)?(?:website|site|store|landing page)|fix\s+(?:my|our)\s+(?:website|site|seo|gmb|google ads|meta ads|shopify)|manage\s+(?:my|our)\s+(?:google ads|meta ads|facebook ads|seo|marketing|social media)|request for proposal|\brfp\b)\b/i.test(
+    lower
+  );
+  const isHiringPost = !isForHirePost && !isInformationalOrNews && hasBusinessNeedSignal;
+  const matchedServices = [];
+  if (/\b(website|web design|web dev|landing page|redesign|wordpress|webflow|framer|wix|squarespace|react|next\.?js|site)\b/i.test(lower)) {
+    matchedServices.push("Website & Redesign");
+  }
+  if (/\b(seo|gmb|google business|google maps|local search|ranking|backlinks|search engine)\b/i.test(lower)) {
+    matchedServices.push("SEO & Google Maps");
+  }
+  if (/\b(google ads|meta ads|facebook ads|instagram ads|ppc|paid ads|adwords|roas|media buyer)\b/i.test(lower)) {
+    matchedServices.push("Paid Ads");
+  }
+  if (/\b(shopify|ecommerce|e-commerce|woocommerce|storefront|checkout|conversion)\b/i.test(lower)) {
+    matchedServices.push("Shopify & E-com");
+  }
+  if (/\b(marketing|lead gen|leads|social media|content|branding|agency|copywriting)\b/i.test(lower)) {
+    matchedServices.push("Marketing & Leads");
+  }
+  const budgetMatch = combined.match(
+    /(?:(?:\$|usd\s*|₹|rs\.?\s*|inr\s*|€|£)\s?\d[\d,]*(?:\.\d+)?(?:\s?[kKmM])?(?:\s*[-–to]+\s*(?:\$|₹|usd|inr)?\s?\d[\d,]*(?:\.\d+)?[kKmM]?)?(?:\s*(?:\/|\bper\b)\s*(?:mo|month|hr|hour|project|week))?|\bbudget(?:\s*(?:is|of|around))?\s*[:-]?\s*(?:\$|₹|usd|inr)?\s?\d[\d,]*[kKmM]?)/i
+  );
+  const budgetSnippet = budgetMatch?.[0]?.replace(/\s+/g, " ").trim().slice(0, 48) ?? null;
+  const extracted = extractSocialsAndEmail(combined);
+  const websites = extractRedditExternalUrls(combined);
+  let intentScore = isHiringPost ? 56 : 12;
+  if (titleExplicitlyHiring) intentScore += 16;
+  if (isHiringPost && matchedServices.length > 0) {
+    intentScore += Math.min(18, 10 + matchedServices.length * 4);
+  }
+  if (isHiringPost && budgetSnippet) intentScore += 14;
+  if (isHiringPost && (extracted.emails.length > 0 || websites.length > 0)) intentScore += 10;
+  if (isForHirePost || isInformationalOrNews) intentScore = Math.min(intentScore, 15);
+  intentScore = Math.max(5, Math.min(100, intentScore));
+  const intentTier = intentScore >= 70 ? "hot" : intentScore >= 45 ? "warm" : "low";
+  return {
+    ...candidate,
+    platform: candidate.platform ?? "reddit",
+    platformLabel: candidate.platformLabel ?? "Reddit",
+    isHiringPost,
+    isForHirePost,
+    isInformationalOrNews,
+    intentScore,
+    intentTier,
+    emails: extracted.emails,
+    websites,
+    budgetSnippet,
+    matchedServices: matchedServices.slice(0, 4)
+  };
+}
+var redditRssCache = /* @__PURE__ */ new Map();
+var pullPushCache = /* @__PURE__ */ new Map();
+var REDDIT_RSS_CACHE_MS = 3 * 60 * 1e3;
+var PULLPUSH_CACHE_MS = 2 * 60 * 1e3;
+async function fetchCombinedSubredditRssPosts(subreddits) {
+  const joined = subreddits.slice(0, 8).join("+");
+  if (!joined) return [];
+  const cacheKey = joined.toLowerCase();
+  const cached = redditRssCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < REDDIT_RSS_CACHE_MS) {
+    return cached.posts;
+  }
+  const rssUrl = `https://www.reddit.com/r/${joined}/new.rss?limit=35`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const res = await fetch(rssUrl, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
+        Accept: "application/atom+xml,application/xml,text/xml"
+      }
+    });
+    if (!res.ok) return [];
+    const xml = (await res.text()).slice(0, 6e5);
+    if (!xml.includes("<entry>")) return [];
+    const entries = xml.split("<entry>").slice(1);
+    const parsed = [];
+    for (const rawEntry of entries) {
+      const entry = rawEntry.split("</entry>")[0] ?? rawEntry;
+      const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const idMatch = entry.match(/<id[^>]*>([\s\S]*?)<\/id>/i);
+      const linkMatch = entry.match(/<link[^>]+href=["']([^"']+)["']/i);
+      const authorMatch = entry.match(/<author>\s*<name>([^<]+)<\/name>/i);
+      const updatedMatch = entry.match(/<(?:updated|published)>([^<]+)<\/(?:updated|published)>/i);
+      const contentMatch = entry.match(/<content[^>]*>([\s\S]*?)<\/content>/i);
+      const categoryMatch = entry.match(/<category[^>]+term=["']([^"']+)["']/i);
+      const rawTitle = decodeXmlEntities((titleMatch?.[1] ?? "").trim());
+      if (!rawTitle) continue;
+      const rawLink = (linkMatch?.[1] ?? "").trim();
+      const permalink = rawLink.startsWith("http") ? rawLink : `https://www.reddit.com/r/${subreddits[0]}/`;
+      const linkSubMatch = permalink.match(/reddit\.com\/r\/([a-zA-Z0-9_]+)/i);
+      const subName = (categoryMatch?.[1] || linkSubMatch?.[1] || subreddits[0]).trim();
+      const rawAuthor = decodeXmlEntities((authorMatch?.[1] ?? "").trim()).replace(/^\/?u\//i, "").trim();
+      const bodyHtml = contentMatch?.[1] ?? "";
+      const cleanBody = stripHtmlTagsClean(bodyHtml).replace(/\s*submitted by\s+\/u\/\S+\s*(?:\[link\]\s*\[comments\])?\s*$/i, "").trim().slice(0, 2400);
+      const idRaw = (idMatch?.[1] ?? permalink).trim();
+      const id = idRaw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(-32) || `rss_${subName}_${parsed.length}`;
+      parsed.push({
+        id,
+        title: rawTitle,
+        selftext: cleanBody,
+        author: rawAuthor || "reddit_user",
+        subreddit: subName,
+        permalink,
+        createdAt: updatedMatch?.[1]?.trim() || (/* @__PURE__ */ new Date()).toISOString(),
+        score: 1,
+        numComments: 0,
+        source: "Reddit RSS"
+      });
+    }
+    if (parsed.length > 0) {
+      redditRssCache.set(cacheKey, { fetchedAt: Date.now(), posts: parsed });
+    }
+    return parsed;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchPullPushPosts(query, subreddit) {
+  const cacheKey = `${(subreddit || "").toLowerCase()}|${query.trim().toLowerCase()}`;
+  const cached = pullPushCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < PULLPUSH_CACHE_MS) {
+    return cached.posts;
+  }
+  const params = new URLSearchParams({
+    size: "25",
+    sort: "desc",
+    sort_type: "created_utc"
+  });
+  if (query.trim()) {
+    params.set("q", query.trim());
+  }
+  if (subreddit) {
+    params.set("subreddit", subreddit);
+  }
+  const url = `https://api.pullpush.io/reddit/search/submission/?${params.toString()}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
+        Accept: "application/json"
+      }
+    });
+    if (!res.ok) return [];
+    const payload = await res.json();
+    const rows = Array.isArray(payload?.data) ? payload.data : [];
+    const results = [];
+    for (const row of rows) {
+      const title = (row.title || "").trim();
+      if (!title) continue;
+      const bodyRaw = (row.selftext || "").trim();
+      if (bodyRaw === "[deleted]" || bodyRaw === "[removed]") continue;
+      const sub = (row.subreddit || subreddit || "reddit").trim();
+      const permalink = row.permalink ? row.permalink.startsWith("http") ? row.permalink : `https://www.reddit.com${row.permalink}` : `https://www.reddit.com/r/${sub}/`;
+      const extraUrl = row.url && !row.url.includes("reddit.com") && !row.url.includes("redd.it") ? `
+${row.url}` : "";
+      const createdAt = typeof row.created_utc === "number" && Number.isFinite(row.created_utc) ? new Date(row.created_utc * 1e3).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+      results.push({
+        id: row.id ? `pp_${row.id}` : `pp_${results.length}`,
+        title,
+        selftext: `${bodyRaw}${extraUrl}`.trim().slice(0, 2400),
+        author: (row.author || "reddit_user").replace(/^u\//i, "").trim(),
+        subreddit: sub,
+        permalink,
+        createdAt,
+        score: typeof row.score === "number" ? row.score : 1,
+        numComments: typeof row.num_comments === "number" ? row.num_comments : 0,
+        source: "PullPush"
+      });
+    }
+    if (results.length > 0) {
+      pullPushCache.set(cacheKey, { fetchedAt: Date.now(), posts: results });
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchHackerNewsPosts(query) {
+  const trimmed = query.trim();
+  const storyQuery = trimmed ? `${trimmed} ("looking to hire" OR "looking for a" OR "need someone" OR "freelancer" OR "agency")` : '"looking to hire" OR "need a website" OR "looking for a freelancer" OR "looking for an agency"';
+  const commentQuery = trimmed ? `"SEEKING FREELANCER" ${trimmed}` : '"SEEKING FREELANCER"';
+  const storyUrl = `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(
+    storyQuery
+  )}&tags=(ask_hn,story)&hitsPerPage=16`;
+  const commentUrl = `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(
+    commentQuery
+  )}&tags=comment&hitsPerPage=18`;
+  const fetchJson = async (targetUrl) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5e3);
+    try {
+      const res = await fetch(targetUrl, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
+          Accept: "application/json"
+        }
+      });
+      if (!res.ok) return [];
+      const payload = await res.json();
+      return Array.isArray(payload?.hits) ? payload.hits : [];
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const [storyHits, commentHits] = await Promise.all([
+    fetchJson(storyUrl),
+    fetchJson(commentUrl)
+  ]);
+  const out = [];
+  for (const hit of storyHits) {
+    const title = (hit.title || "").trim();
+    if (!title) continue;
+    const rawBody = hit.story_text || hit.comment_text || "";
+    const cleanBody = stripHtmlTagsClean(rawBody).slice(0, 2200);
+    const hnLink = hit.objectID ? `https://news.ycombinator.com/item?id=${hit.objectID}` : "https://news.ycombinator.com/";
+    const extUrl = hit.url && !hit.url.includes("ycombinator.com") ? `
+${hit.url}` : "";
+    out.push({
+      id: `hn_s_${hit.objectID || out.length}`,
+      platform: "hackernews",
+      platformLabel: "Hacker News",
+      title,
+      selftext: `${cleanBody}${extUrl}`.trim(),
+      author: hit.author || "hn_user",
+      subreddit: "HackerNews",
+      permalink: hnLink,
+      createdAt: hit.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+      score: typeof hit.points === "number" ? hit.points : 1,
+      numComments: typeof hit.num_comments === "number" ? hit.num_comments : 0,
+      source: "HN Algolia API"
+    });
+  }
+  for (const hit of commentHits) {
+    const cleanBody = stripHtmlTagsClean(hit.comment_text || "").slice(0, 2200);
+    if (!cleanBody) continue;
+    if (!/^\s*seeking\s+freelancer\b/i.test(cleanBody)) continue;
+    const firstLine = cleanBody.split("\n")[0]?.trim() || cleanBody.slice(0, 115);
+    const title = firstLine.length > 115 ? `${firstLine.slice(0, 112)}...` : firstLine;
+    const hnLink = hit.objectID ? `https://news.ycombinator.com/item?id=${hit.objectID}` : "https://news.ycombinator.com/";
+    out.push({
+      id: `hn_c_${hit.objectID || out.length}`,
+      platform: "hackernews",
+      platformLabel: "Hacker News",
+      title,
+      selftext: cleanBody,
+      author: hit.author || "hn_founder",
+      subreddit: "Seeking Freelancer",
+      permalink: hnLink,
+      createdAt: hit.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+      score: 1,
+      numComments: 0,
+      source: "HN Seeking Freelancer"
+    });
+  }
+  return out;
+}
+async function fetchMastodonTagPosts(query) {
+  const lower = query.toLowerCase();
+  const tag = lower.includes("freelance") ? "freelance" : "hiring";
+  const url = `https://mastodon.social/api/v1/timelines/tag/${encodeURIComponent(tag)}?limit=24`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5e3);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
+        Accept: "application/json"
+      }
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    const out = [];
+    for (const row of rows) {
+      if (row.language && row.language !== "en") continue;
+      const body = stripHtmlTagsClean(row.content || "");
+      if (!body || body.length < 24) continue;
+      const firstLine = body.split("\n")[0]?.trim() || body.slice(0, 110);
+      const title = firstLine.length > 110 ? `${firstLine.slice(0, 107)}...` : firstLine;
+      out.push({
+        id: `masto_${row.id || out.length}`,
+        platform: "mastodon",
+        platformLabel: "Mastodon",
+        title,
+        selftext: body.slice(0, 2e3),
+        author: row.account?.acct || row.account?.username || "mastodon_user",
+        subreddit: `#${tag}`,
+        permalink: row.url || `https://mastodon.social/tags/${tag}`,
+        createdAt: row.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+        score: typeof row.favourites_count === "number" ? row.favourites_count : 1,
+        numComments: typeof row.replies_count === "number" ? row.replies_count : 0,
+        source: "Mastodon Public Feed"
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchDevToPosts(_query) {
+  const tag = "hiring";
+  const url = `https://dev.to/api/articles?tag=${encodeURIComponent(tag)}&per_page=15`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5e3);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
+        Accept: "application/json"
+      }
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    return rows.filter((r) => Boolean(r.title && r.url)).map((r, idx) => ({
+      id: `devto_${r.id ?? idx}`,
+      platform: "devto",
+      platformLabel: "Dev.to",
+      title: (r.title || "").trim(),
+      selftext: (r.description || "").trim(),
+      author: r.user?.username || "dev_member",
+      subreddit: `#${tag}`,
+      permalink: r.url || "https://dev.to/",
+      createdAt: r.published_at || (/* @__PURE__ */ new Date()).toISOString(),
+      score: typeof r.positive_reactions_count === "number" ? r.positive_reactions_count : 1,
+      numComments: typeof r.comments_count === "number" ? r.comments_count : 0,
+      source: "Dev.to Public API"
+    }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchLemmyPosts(query) {
+  const effectiveQuery = query.trim() ? `${query.trim()} hiring` : "looking to hire website";
+  const url = `https://lemmy.world/api/v3/search?q=${encodeURIComponent(
+    effectiveQuery
+  )}&type_=Posts&sort=New&limit=16`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5e3);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
+        Accept: "application/json"
+      }
+    });
+    if (!res.ok) return [];
+    const payload = await res.json();
+    const rows = Array.isArray(payload?.posts) ? payload.posts : [];
+    const out = [];
+    for (const item of rows) {
+      const title = (item.post?.name || "").trim();
+      if (!title) continue;
+      const bodyRaw = (item.post?.body || "").trim();
+      const extraUrl = item.post?.url ? `
+${item.post.url}` : "";
+      out.push({
+        id: `lemmy_${item.post?.id ?? out.length}`,
+        platform: "lemmy",
+        platformLabel: "Lemmy",
+        title,
+        selftext: `${bodyRaw}${extraUrl}`.trim().slice(0, 2e3),
+        author: item.creator?.name || "lemmy_user",
+        subreddit: item.community?.name || "lemmy.world",
+        permalink: item.post?.ap_id || "https://lemmy.world/",
+        createdAt: item.post?.published || (/* @__PURE__ */ new Date()).toISOString(),
+        score: typeof item.counts?.score === "number" ? item.counts.score : 1,
+        numComments: typeof item.counts?.comments === "number" ? item.counts.comments : 0,
+        source: "Lemmy Public API"
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchWebSocialPosts(query) {
+  const effectiveQuery = query.trim() || "website OR seo OR agency";
+  const searchQ = `(site:x.com OR site:twitter.com OR site:linkedin.com/posts OR site:indiehackers.com) ${effectiveQuery} ("looking to hire" OR "looking for a" OR "need a website" OR "need an agency")`;
+  const ddg = await searchDuckDuckGoHtml(searchQ);
+  const out = [];
+  for (const r of ddg.results) {
+    const lowerUrl = r.url.toLowerCase();
+    let label = "Web Social";
+    if (lowerUrl.includes("x.com/") || lowerUrl.includes("twitter.com/")) {
+      label = "X / Twitter (Web)";
+    } else if (lowerUrl.includes("linkedin.com/")) {
+      label = "LinkedIn (Web)";
+    } else if (lowerUrl.includes("indiehackers.com/")) {
+      label = "IndieHackers";
+    } else {
+      continue;
+    }
+    out.push({
+      id: `websoc_${crypto.createHash("md5").update(r.url).digest("hex").slice(0, 12)}`,
+      platform: "web_social",
+      platformLabel: label,
+      title: r.title.trim(),
+      selftext: r.snippet,
+      author: "public_post",
+      subreddit: label,
+      permalink: r.url,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      score: 1,
+      numComments: 0,
+      source: "Public Web Index"
+    });
+  }
+  return out;
+}
+function extractJsonObjectFromText(text) {
+  const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(cleaned.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+function extractJsonArrayFromText(text) {
+  const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const start = cleaned.indexOf("[");
+  const end = cleaned.lastIndexOf("]");
+  if (start === -1 || end <= start) return [];
+  try {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+var DATA_DIR = IS_SERVERLESS ? path.join(os.tmpdir(), "leadfind-data") : path.resolve(__dirname, ".data");
+var SUBSCRIPTIONS_FILE = path.join(DATA_DIR, "subscriptions.json");
+var PAYMENT_REQUESTS_FILE = path.join(DATA_DIR, "payment_requests.json");
+var SEARCH_RATE_LIMIT_FILE = path.join(DATA_DIR, "search_rate_limits.json");
+var FREE_DAILY_SEARCH_LIMIT = 3;
+var SEARCH_HOURLY_LIMIT = 10;
+var SEARCH_WINDOW_MS = 60 * 60 * 1e3;
+var DAY_MS = 24 * 60 * 60 * 1e3;
+var memoryJsonStores = /* @__PURE__ */ new Map();
+var consumedSearchNonces = /* @__PURE__ */ new Set();
+var FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY || process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || "";
+try {
+  for (const baseDir of [process.cwd(), __dirname, path.resolve(__dirname, "..")]) {
+    const fbCfgPath = path.resolve(baseDir, "firebase-applet-config.json");
+    if (fs.existsSync(fbCfgPath)) {
+      const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, "utf8"));
+      if (fbCfg?.apiKey) {
+        FIREBASE_WEB_API_KEY = fbCfg.apiKey;
+        break;
+      }
+    }
+  }
+} catch {
+}
+var SEARCH_TOKEN_SECRET = process.env.SEARCH_TOKEN_SECRET?.trim() || process.env.RAZORPAY_KEY_SECRET?.trim() || process.env.GEMINI_API_KEY?.trim() || FIREBASE_WEB_API_KEY || "leadfind-internal-token-secret";
+var ADMIN_EMAIL = "vinebdigital01@gmail.com";
+function isAdminEmail(email) {
+  if (!email) return false;
+  return email.trim().toLowerCase() === ADMIN_EMAIL;
+}
+async function verifyFirebaseBearerToken(req) {
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!token || !FIREBASE_WEB_API_KEY) return null;
+  try {
+    const r = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken: token })
+      }
+    );
+    if (!r.ok) return null;
+    const data = await r.json();
+    const u = data.users?.[0];
+    if (!u?.localId) return null;
+    return {
+      uid: u.localId,
+      email: (u.email || "").trim().toLowerCase(),
+      emailVerified: Boolean(u.emailVerified)
+    };
+  } catch {
+    return null;
+  }
+}
+function readJsonStore(filePath) {
+  try {
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        memoryJsonStores.set(filePath, parsed);
+        return parsed;
+      }
+    }
+  } catch {
+  }
+  const mem = memoryJsonStores.get(filePath);
+  if (mem && typeof mem === "object") {
+    return { ...mem };
+  }
+  return {};
+}
+function writeJsonStore(filePath, store) {
+  memoryJsonStores.set(filePath, { ...store });
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const tmpFile = `${filePath}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), "utf8");
+    fs.renameSync(tmpFile, filePath);
+  } catch {
+  }
+}
+function readSubscriptions() {
+  return readJsonStore(SUBSCRIPTIONS_FILE);
+}
+function writeSubscriptions(store) {
+  writeJsonStore(SUBSCRIPTIONS_FILE, store);
+}
+function readPaymentRequests() {
+  return readJsonStore(PAYMENT_REQUESTS_FILE);
+}
+function writePaymentRequests(store) {
+  writeJsonStore(PAYMENT_REQUESTS_FILE, store);
+}
+function getActiveSubscription(uid) {
+  if (!uid || typeof uid !== "string") return null;
+  const cleanUid = uid.trim();
+  if (!cleanUid) return null;
+  const store = readSubscriptions();
+  const record = store[cleanUid];
+  if (!record) return null;
+  if (record.plan !== "weekly_99" && record.plan !== "monthly_199" || !record.expiresAt || record.verifiedBy !== "razorpay_api" && record.verifiedBy !== "admin_utr_approved") {
+    delete store[cleanUid];
+    try {
+      writeSubscriptions(store);
+    } catch {
+    }
+    return null;
+  }
+  const expiresMs = new Date(record.expiresAt).getTime();
+  if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+    delete store[cleanUid];
+    try {
+      writeSubscriptions(store);
+    } catch {
+    }
+    return null;
+  }
+  return record;
+}
+function isValidUpiUtr(rawRef) {
+  const normalized = rawRef.trim().replace(/\s+/g, "");
+  if (!/^\d{12}$/.test(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      reason: "Enter a valid 12-digit numeric UPI UTR / Reference number (e.g. 431298451209)."
+    };
+  }
+  if (/(\d)\1{6,}/.test(normalized) || "01234567890123456789".includes(normalized) || "98765432109876543210".includes(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      reason: "That looks like a placeholder sequence, not a real 12-digit UPI UTR."
+    };
+  }
+  return { valid: true, normalized };
+}
+function getLatestRequestForUid(uid) {
+  const all = Object.values(readPaymentRequests()).filter((r) => r.uid === uid);
+  if (all.length === 0) return null;
+  all.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+  return all[0];
+}
+var CURRENT_FREE_RESET_VERSION = 2;
+function readSearchRateLimits() {
+  return readJsonStore(SEARCH_RATE_LIMIT_FILE);
+}
+function writeSearchRateLimits(store) {
+  writeJsonStore(SEARCH_RATE_LIMIT_FILE, store);
+}
+function normalizeTzOffsetMinutes(raw) {
+  const parsed = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(parsed)) return -330;
+  return Math.max(-840, Math.min(720, Math.round(parsed)));
+}
+function computeNextMidnightMs(nowMs, tzOffsetMinutes) {
+  const offsetMs = tzOffsetMinutes * 60 * 1e3;
+  const localNowMs = nowMs - offsetMs;
+  const localNextMidnightMs = (Math.floor(localNowMs / DAY_MS) + 1) * DAY_MS;
+  return localNextMidnightMs + offsetMs;
+}
+function resetExhaustedSearchLimitsInStore(options) {
+  const store = readSearchRateLimits();
+  const now = Date.now();
+  let resetCount = 0;
+  for (const [key, raw] of Object.entries(store)) {
+    if (Array.isArray(raw)) {
+      store[key] = {
+        dailyCount: 0,
+        lastResetAtMs: now,
+        nextResetAtMs: computeNextMidnightMs(now, -330),
+        hourlyTimestamps: [],
+        resetVersion: CURRENT_FREE_RESET_VERSION
+      };
+      resetCount += 1;
+      continue;
+    }
+    if (!raw || typeof raw !== "object") continue;
+    const versionOk = typeof raw.resetVersion === "number" && raw.resetVersion >= CURRENT_FREE_RESET_VERSION;
+    const isExhausted = typeof raw.dailyCount === "number" && raw.dailyCount >= FREE_DAILY_SEARCH_LIMIT;
+    if (options?.onlyOutdatedEpoch && versionOk) {
+      continue;
+    }
+    if (options?.allUsers || isExhausted) {
+      store[key] = {
+        dailyCount: 0,
+        lastResetAtMs: now,
+        nextResetAtMs: typeof raw.nextResetAtMs === "number" && raw.nextResetAtMs > now ? raw.nextResetAtMs : computeNextMidnightMs(now, -330),
+        hourlyTimestamps: [],
+        resetVersion: CURRENT_FREE_RESET_VERSION
+      };
+      resetCount += 1;
+    } else if (!versionOk) {
+      store[key] = {
+        ...raw,
+        resetVersion: CURRENT_FREE_RESET_VERSION
+      };
+    }
+  }
+  try {
+    writeSearchRateLimits(store);
+  } catch {
+  }
+  return resetCount;
+}
+function syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now = Date.now()) {
+  const raw = store[rateKey];
+  let record;
+  let changed = false;
+  if (Array.isArray(raw)) {
+    const validHourly = raw.filter(
+      (ts) => typeof ts === "number" && ts > now - SEARCH_WINDOW_MS && ts <= now + 1e3
+    );
+    record = {
+      dailyCount: 0,
+      lastResetAtMs: now,
+      nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+      hourlyTimestamps: validHourly,
+      resetVersion: CURRENT_FREE_RESET_VERSION
+    };
+    changed = true;
+  } else if (raw && typeof raw === "object" && typeof raw.nextResetAtMs === "number" && Number.isFinite(raw.nextResetAtMs)) {
+    const rawDaily = typeof raw.dailyCount === "number" && raw.dailyCount >= 0 ? Math.floor(raw.dailyCount) : 0;
+    const rawVersion = typeof raw.resetVersion === "number" ? raw.resetVersion : 1;
+    if (rawVersion < CURRENT_FREE_RESET_VERSION && rawDaily >= FREE_DAILY_SEARCH_LIMIT) {
+      record = {
+        dailyCount: 0,
+        lastResetAtMs: now,
+        nextResetAtMs: raw.nextResetAtMs > now ? raw.nextResetAtMs : computeNextMidnightMs(now, tzOffsetMinutes),
+        hourlyTimestamps: [],
+        resetVersion: CURRENT_FREE_RESET_VERSION
+      };
+      changed = true;
+    } else {
+      record = {
+        dailyCount: rawDaily,
+        lastResetAtMs: typeof raw.lastResetAtMs === "number" && Number.isFinite(raw.lastResetAtMs) ? raw.lastResetAtMs : now,
+        nextResetAtMs: raw.nextResetAtMs,
+        hourlyTimestamps: Array.isArray(raw.hourlyTimestamps) ? raw.hourlyTimestamps.filter(
+          (ts) => typeof ts === "number" && ts <= now + 1e3
+        ) : [],
+        resetVersion: CURRENT_FREE_RESET_VERSION,
+        lastSearchAtMs: typeof raw.lastSearchAtMs === "number" && Number.isFinite(raw.lastSearchAtMs) ? raw.lastSearchAtMs : void 0
+      };
+      if (rawVersion < CURRENT_FREE_RESET_VERSION) {
+        changed = true;
+      }
+    }
+  } else {
+    record = {
+      dailyCount: 0,
+      lastResetAtMs: now,
+      nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+      hourlyTimestamps: [],
+      resetVersion: CURRENT_FREE_RESET_VERSION
+    };
+    changed = true;
+  }
+  if (now >= record.nextResetAtMs) {
+    record = {
+      dailyCount: 0,
+      lastResetAtMs: now,
+      nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+      hourlyTimestamps: [],
+      resetVersion: CURRENT_FREE_RESET_VERSION
+    };
+    changed = true;
+  }
+  store[rateKey] = record;
+  return { record, changed };
+}
+function getSearchQuotaState(rateKey, isPaid, tzOffsetMinutes) {
+  const now = Date.now();
+  const store = readSearchRateLimits();
+  const { record, changed } = syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now);
+  if (changed) {
+    try {
+      writeSearchRateLimits(store);
+    } catch {
+    }
+  }
+  const used = isPaid ? 0 : Math.min(FREE_DAILY_SEARCH_LIMIT, record.dailyCount);
+  const remaining = isPaid ? FREE_DAILY_SEARCH_LIMIT : Math.max(0, FREE_DAILY_SEARCH_LIMIT - used);
+  return {
+    freeDailyLimit: FREE_DAILY_SEARCH_LIMIT,
+    freeSearchesUsed: used,
+    freeSearchesRemaining: remaining,
+    nextResetAt: new Date(record.nextResetAtMs).toISOString()
+  };
+}
+function getClientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  const raw = Array.isArray(forwarded) ? forwarded[0] : typeof forwarded === "string" ? forwarded.split(",")[0] : req.ip;
+  return (raw || "unknown").trim();
+}
+function createSignedSearchToken() {
+  const exp = Date.now() + 2 * 60 * 1e3;
+  const nonce = crypto.randomBytes(8).toString("hex");
+  const payload = `${exp}.${nonce}`;
+  const sig = crypto.createHmac("sha256", SEARCH_TOKEN_SECRET).update(payload).digest("hex").slice(0, 24);
+  return `${payload}.${sig}`;
+}
+function consumeSearchRateLimit(rateKey, isPaid, tzOffsetMinutes) {
+  const now = Date.now();
+  const store = readSearchRateLimits();
+  const { record } = syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now);
+  const nextResetIso = new Date(record.nextResetAtMs).toISOString();
+  if (!isPaid) {
+    if (record.dailyCount >= FREE_DAILY_SEARCH_LIMIT) {
+      store[rateKey] = record;
+      try {
+        writeSearchRateLimits(store);
+      } catch {
+      }
+      return {
+        allowed: false,
+        dailyLimitReached: true,
+        retryAfterSeconds: Math.max(1, Math.ceil((record.nextResetAtMs - now) / 1e3)),
+        freeSearchesUsed: record.dailyCount,
+        freeSearchesRemaining: 0,
+        nextResetAt: nextResetIso
+      };
+    }
+    record.dailyCount += 1;
+    record.lastSearchAtMs = now;
+    store[rateKey] = record;
+    try {
+      writeSearchRateLimits(store);
+    } catch {
+    }
+    return {
+      allowed: true,
+      retryAfterSeconds: 0,
+      freeSearchesUsed: record.dailyCount,
+      freeSearchesRemaining: Math.max(0, FREE_DAILY_SEARCH_LIMIT - record.dailyCount),
+      nextResetAt: nextResetIso,
+      searchToken: createSignedSearchToken()
+    };
+  }
+  const effectiveWindowStart = Math.max(now - SEARCH_WINDOW_MS, record.lastResetAtMs);
+  const recent = record.hourlyTimestamps.filter(
+    (ts) => typeof ts === "number" && ts > effectiveWindowStart && ts <= now + 1e3
+  );
+  if (recent.length >= SEARCH_HOURLY_LIMIT) {
+    const oldestInWindow = recent[0];
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((oldestInWindow + SEARCH_WINDOW_MS - now) / 1e3)
+    );
+    record.hourlyTimestamps = recent;
+    store[rateKey] = record;
+    try {
+      writeSearchRateLimits(store);
+    } catch {
+    }
+    return {
+      allowed: false,
+      retryAfterSeconds,
+      freeSearchesUsed: 0,
+      freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
+      nextResetAt: nextResetIso
+    };
+  }
+  recent.push(now);
+  record.hourlyTimestamps = recent;
+  record.lastSearchAtMs = now;
+  store[rateKey] = record;
+  try {
+    writeSearchRateLimits(store);
+  } catch {
+  }
+  return {
+    allowed: true,
+    retryAfterSeconds: 0,
+    freeSearchesUsed: 0,
+    freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
+    nextResetAt: nextResetIso,
+    searchToken: createSignedSearchToken()
+  };
+}
+function consumeValidSearchToken(token) {
+  if (!token || typeof token !== "string") return false;
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [expStr, nonce, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= Date.now() || !nonce || !sig) {
+    return false;
+  }
+  const expectedSig = crypto.createHmac("sha256", SEARCH_TOKEN_SECRET).update(`${expStr}.${nonce}`).digest("hex").slice(0, 24);
+  if (sig.length !== expectedSig.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+    return false;
+  }
+  if (consumedSearchNonces.has(nonce)) {
+    return false;
+  }
+  consumedSearchNonces.add(nonce);
+  if (consumedSearchNonces.size > 500) {
+    const first = consumedSearchNonces.values().next().value;
+    if (first) consumedSearchNonces.delete(first);
+  }
+  return true;
+}
+function hasActiveFreeEnrichmentAccess(uid, tzOffsetMinutes) {
+  if (!uid) return false;
+  const now = Date.now();
+  const store = readSearchRateLimits();
+  const { record, changed } = syncUserLimitRecord(store, `uid:${uid}`, tzOffsetMinutes, now);
+  if (changed) {
+    try {
+      writeSearchRateLimits(store);
+    } catch {
+    }
+  }
+  if (record.dailyCount < FREE_DAILY_SEARCH_LIMIT) {
+    return true;
+  }
+  return record.dailyCount === FREE_DAILY_SEARCH_LIMIT && typeof record.lastSearchAtMs === "number" && now - record.lastSearchAtMs < 15 * 60 * 1e3;
+}
+function createApiApp() {
+  const app2 = express();
+  app2.set("trust proxy", 1);
+  app2.use((req, _res, next) => {
+    const anyReq = req;
+    if (anyReq.readableEnded && anyReq.body !== void 0) {
+      anyReq._body = true;
+    }
+    next();
+  });
+  app2.use(express.json({ limit: "1mb" }));
+  app2.get("/api/health", (_req, res) => {
+    res.json({ ok: true, service: "leadfind-api" });
+  });
+  app2.post("/api/search/authorize", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    const { uid: bodyUidRaw, tzOffsetMinutes: rawTz } = req.body || {};
+    const bodyUid = typeof bodyUidRaw === "string" ? bodyUidRaw.trim() : "";
+    const uid = verifiedUser?.uid || bodyUid;
+    if (!uid) {
+      res.status(401).json({ ok: false, error: "Sign in required to run a search." });
+      return;
+    }
+    const tzOffsetMinutes = normalizeTzOffsetMinutes(rawTz);
+    const isPaid = Boolean(getActiveSubscription(uid));
+    const result = consumeSearchRateLimit(`uid:${uid}`, isPaid, tzOffsetMinutes);
+    if (!result.allowed) {
+      if (result.dailyLimitReached) {
+        res.status(429).json({
+          ok: false,
+          dailyLimitReached: true,
+          freeSearchesUsed: result.freeSearchesUsed,
+          freeSearchesRemaining: 0,
+          nextResetAt: result.nextResetAt,
+          retryAfterSeconds: result.retryAfterSeconds,
+          error: "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now."
+        });
+        return;
+      }
+      res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        retryAfterSeconds: result.retryAfterSeconds,
+        nextResetAt: result.nextResetAt,
+        error: "Search temporarily paused due to high scan activity. Please try again in a few minutes."
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      searchToken: result.searchToken,
+      freeSearchesUsed: result.freeSearchesUsed,
+      freeSearchesRemaining: result.freeSearchesRemaining,
+      nextResetAt: result.nextResetAt
+    });
+  });
+  app2.get("/api/payments/status", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    const queryUid = typeof req.query.uid === "string" ? req.query.uid.trim() : "";
+    const uid = verifiedUser?.uid || queryUid;
+    if (!uid) {
+      res.status(400).json({ ok: false, error: "Authentication or uid is required." });
+      return;
+    }
+    const tzOffsetMinutes = normalizeTzOffsetMinutes(req.query.tzOffsetMinutes);
+    const active = getActiveSubscription(uid);
+    const quota = getSearchQuotaState(`uid:${uid}`, Boolean(active), tzOffsetMinutes);
+    const latestRequest = getLatestRequestForUid(uid);
+    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || "";
+    const razorpayEnabled = Boolean(
+      razorpayKeyId && process.env.RAZORPAY_KEY_SECRET?.trim()
+    );
+    const adminUser = Boolean(verifiedUser && isAdminEmail(verifiedUser.email));
+    const allActiveSubs = adminUser ? Object.values(readSubscriptions()).filter((s) => getActiveSubscription(s.uid) !== null) : [];
+    const pendingUtrCount = adminUser ? Object.values(readPaymentRequests()).filter((r) => r.status === "pending").length : 0;
+    const activePaidCount = allActiveSubs.length;
+    const totalRevenueInr = allActiveSubs.reduce((acc, s) => acc + (s.amountInr || 0), 0);
+    res.json({
+      ok: true,
+      serverVerified: true,
+      hasActivePlan: Boolean(active),
+      plan: active ? active.plan : "free",
+      amountInr: active ? active.amountInr : null,
+      planExpiresAt: active ? active.expiresAt : null,
+      lastPaymentRef: active ? active.paymentRef : null,
+      verifiedBy: active ? active.verifiedBy : null,
+      freeDailyLimit: quota.freeDailyLimit,
+      freeSearchesUsed: quota.freeSearchesUsed,
+      freeSearchesRemaining: quota.freeSearchesRemaining,
+      nextResetAt: quota.nextResetAt,
+      isAdmin: adminUser,
+      pendingUtrCount,
+      activePaidUsersCount: activePaidCount,
+      totalRevenueInr,
+      razorpayEnabled,
+      razorpayKeyId: razorpayEnabled ? razorpayKeyId : null,
+      upiId: process.env.UPI_ID?.trim() || "s5305704393562990@slc",
+      upiPayeeName: process.env.UPI_PAYEE_NAME?.trim() || "VINEBDIGITAL",
+      latestRequest: latestRequest ? {
+        utr: latestRequest.utr,
+        plan: latestRequest.plan,
+        amountInr: latestRequest.amountInr,
+        status: latestRequest.status,
+        note: latestRequest.note ?? null,
+        submittedAt: latestRequest.submittedAt,
+        reviewedAt: latestRequest.reviewedAt ?? null
+      } : null
+    });
+  });
+  app2.post("/api/payments/submit-utr", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({
+        ok: false,
+        error: "Please sign in with Google again so your session token can be verified."
+      });
+      return;
+    }
+    const { plan, paymentRef } = req.body;
+    if (plan !== "weekly_99" && plan !== "monthly_199") {
+      res.status(400).json({ ok: false, error: "Select a valid paid plan (weekly_99 or monthly_199)." });
+      return;
+    }
+    const utrCheck = isValidUpiUtr(typeof paymentRef === "string" ? paymentRef : "");
+    if (!utrCheck.valid) {
+      res.status(400).json({ ok: false, error: utrCheck.reason });
+      return;
+    }
+    const requests = readPaymentRequests();
+    const existing = requests[utrCheck.normalized];
+    if (existing) {
+      if (existing.uid !== verifiedUser.uid) {
+        res.status(409).json({
+          ok: false,
+          error: "This 12-digit UTR has already been submitted on another account."
+        });
+        return;
+      }
+      if (existing.status === "pending") {
+        res.status(409).json({
+          ok: false,
+          error: `UTR ${utrCheck.normalized} is already queued and awaiting bank/UPI verification.`
+        });
+        return;
+      }
+      if (existing.status === "rejected") {
+        res.status(400).json({
+          ok: false,
+          error: existing.note || `UTR ${utrCheck.normalized} was rejected as not received. Enter a valid UTR.`
+        });
+        return;
+      }
+      res.status(409).json({
+        ok: false,
+        error: `UTR ${utrCheck.normalized} has already been used.`
+      });
+      return;
+    }
+    const amountInr = plan === "weekly_99" ? 99 : 199;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const entry = {
+      utr: utrCheck.normalized,
+      uid: verifiedUser.uid,
+      email: verifiedUser.email,
+      plan,
+      amountInr,
+      status: "pending",
+      submittedAt: nowIso
+    };
+    requests[utrCheck.normalized] = entry;
+    writePaymentRequests(requests);
+    res.json({
+      ok: true,
+      hasActivePlan: false,
+      status: "pending",
+      message: `UTR ${utrCheck.normalized} submitted for \u20B9${amountInr}. Paid features unlock once the payment is verified.`,
+      request: entry
+    });
+  });
+  app2.post("/api/payments/verify", (_req, res) => {
+    res.status(403).json({
+      ok: false,
+      error: "Unverified UTR auto-activation is disabled. Submit your 12-digit UTR for verification."
+    });
+  });
+  app2.post("/api/payments/razorpay/create-order", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in required." });
+      return;
+    }
+    const keyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    if (!keyId || !keySecret) {
+      res.status(501).json({ ok: false, error: "Razorpay gateway keys are not configured on server." });
+      return;
+    }
+    const { plan } = req.body;
+    if (plan !== "weekly_99" && plan !== "monthly_199") {
+      res.status(400).json({ ok: false, error: "Invalid plan selected." });
+      return;
+    }
+    const amountPaise = plan === "weekly_99" ? 9900 : 19900;
+    try {
+      const basicAuth = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
+      const r = await fetch("https://api.razorpay.com/v1/orders", {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          amount: amountPaise,
+          currency: "INR",
+          receipt: `la_${verifiedUser.uid.slice(0, 14)}_${Date.now()}`,
+          notes: { uid: verifiedUser.uid, email: verifiedUser.email, plan }
+        })
+      });
+      const data = await r.json();
+      if (!r.ok || !data.id) {
+        res.status(502).json({ ok: false, error: data.error?.description || "Failed to create Razorpay order." });
+        return;
+      }
+      res.json({ ok: true, orderId: data.id, amount: data.amount, currency: data.currency || "INR", keyId });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : "Razorpay error." });
+    }
+  });
+  app2.post("/api/payments/razorpay/verify", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in required." });
+      return;
+    }
+    const keyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    if (!keyId || !keySecret) {
+      res.status(501).json({ ok: false, error: "Razorpay gateway keys are not configured." });
+      return;
+    }
+    const { plan, razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    if (plan !== "weekly_99" && plan !== "monthly_199" || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      res.status(400).json({ ok: false, error: "Missing Razorpay payment signature fields." });
+      return;
+    }
+    const expectedSig = crypto.createHmac("sha256", keySecret).update(`${razorpay_order_id}|${razorpay_payment_id}`).digest("hex");
+    if (expectedSig.length !== razorpay_signature.length || !crypto.timingSafeEqual(Buffer.from(expectedSig), Buffer.from(razorpay_signature))) {
+      res.status(400).json({ ok: false, error: "Razorpay payment signature verification failed." });
+      return;
+    }
+    const expectedPaise = plan === "weekly_99" ? 9900 : 19900;
+    try {
+      const basicAuth = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
+      const r = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpay_payment_id)}`, {
+        headers: { Authorization: `Basic ${basicAuth}` }
+      });
+      const payment = await r.json();
+      if (!r.ok || payment.status !== "captured" || payment.amount !== expectedPaise || payment.order_id !== razorpay_order_id) {
+        res.status(400).json({ ok: false, error: "Razorpay payment not captured or amount mismatch." });
+        return;
+      }
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : "Unable to confirm payment with Razorpay." });
+      return;
+    }
+    const amountInr = plan === "weekly_99" ? 99 : 199;
+    const durationDays = plan === "weekly_99" ? 7 : 30;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1e3).toISOString();
+    const store = readSubscriptions();
+    store[verifiedUser.uid] = {
+      uid: verifiedUser.uid,
+      email: verifiedUser.email,
+      plan,
+      amountInr,
+      paymentRef: razorpay_payment_id,
+      paymentToken: crypto.randomBytes(24).toString("hex"),
+      verifiedBy: "razorpay_api",
+      activatedAt: nowIso,
+      expiresAt,
+      updatedAt: nowIso
+    };
+    writeSubscriptions(store);
+    res.json({
+      ok: true,
+      hasActivePlan: true,
+      plan,
+      amountInr,
+      planExpiresAt: expiresAt,
+      lastPaymentRef: razorpay_payment_id
+    });
+  });
+  resetExhaustedSearchLimitsInStore({ onlyOutdatedEpoch: true });
+  app2.get("/api/admin/payments", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+      res.status(403).json({ ok: false, error: "Admin access required." });
+      return;
+    }
+    const requests = Object.values(readPaymentRequests()).sort(
+      (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+    );
+    const subscriptions = Object.values(readSubscriptions()).filter(
+      (s) => getActiveSubscription(s.uid) !== null
+    );
+    const limitsStore = readSearchRateLimits();
+    const now = Date.now();
+    const exhaustedFreeCount = Object.values(limitsStore).filter((raw) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+      if (raw.nextResetAtMs <= now) return false;
+      return typeof raw.dailyCount === "number" && raw.dailyCount >= FREE_DAILY_SEARCH_LIMIT;
+    }).length;
+    const totalRevenueInr = subscriptions.reduce((acc, s) => acc + (s.amountInr || 0), 0);
+    res.json({
+      ok: true,
+      requests,
+      subscriptions,
+      exhaustedFreeCount,
+      activePaidUsersCount: subscriptions.length,
+      totalRevenueInr
+    });
+  });
+  app2.post("/api/admin/limits/reset", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+      res.status(403).json({ ok: false, error: "Admin access required." });
+      return;
+    }
+    const { all } = req.body || {};
+    const resetCount = resetExhaustedSearchLimitsInStore({ allUsers: Boolean(all) });
+    res.json({ ok: true, resetCount });
+  });
+  app2.post("/api/admin/payments/approve", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+      res.status(403).json({ ok: false, error: "Admin access required." });
+      return;
+    }
+    const { utr } = req.body;
+    const cleanUtr = (utr || "").trim();
+    const requests = readPaymentRequests();
+    const entry = requests[cleanUtr];
+    if (!entry) {
+      res.status(404).json({ ok: false, error: "UTR request not found." });
+      return;
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const durationDays = entry.plan === "weekly_99" ? 7 : 30;
+    const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1e3).toISOString();
+    entry.status = "approved";
+    entry.reviewedAt = nowIso;
+    entry.reviewedBy = verifiedUser.email;
+    requests[cleanUtr] = entry;
+    writePaymentRequests(requests);
+    const subs = readSubscriptions();
+    subs[entry.uid] = {
+      uid: entry.uid,
+      email: entry.email,
+      plan: entry.plan,
+      amountInr: entry.amountInr,
+      paymentRef: entry.utr,
+      paymentToken: crypto.randomBytes(24).toString("hex"),
+      verifiedBy: "admin_utr_approved",
+      activatedAt: nowIso,
+      expiresAt,
+      updatedAt: nowIso
+    };
+    writeSubscriptions(subs);
+    res.json({ ok: true, approved: entry, subscription: subs[entry.uid] });
+  });
+  app2.post("/api/admin/payments/reject", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+      res.status(403).json({ ok: false, error: "Admin access required." });
+      return;
+    }
+    const { utr, note } = req.body;
+    const cleanUtr = (utr || "").trim();
+    const requests = readPaymentRequests();
+    const entry = requests[cleanUtr];
+    if (!entry) {
+      res.status(404).json({ ok: false, error: "UTR request not found." });
+      return;
+    }
+    entry.status = "rejected";
+    entry.note = (note || "UTR not matched in bank/UPI statement.").slice(0, 200);
+    entry.reviewedAt = (/* @__PURE__ */ new Date()).toISOString();
+    entry.reviewedBy = verifiedUser.email;
+    requests[cleanUtr] = entry;
+    writePaymentRequests(requests);
+    const subs = readSubscriptions();
+    if (subs[entry.uid]?.paymentRef === cleanUtr) {
+      delete subs[entry.uid];
+      writeSubscriptions(subs);
+    }
+    res.json({ ok: true, rejected: entry });
+  });
+  app2.post("/api/admin/payments/revoke", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+      res.status(403).json({ ok: false, error: "Admin access required." });
+      return;
+    }
+    const { uid, all } = req.body;
+    if (all) {
+      writeSubscriptions({});
+      res.json({ ok: true, clearedAll: true });
+      return;
+    }
+    const cleanUid = (uid || "").trim();
+    const subs = readSubscriptions();
+    delete subs[cleanUid];
+    writeSubscriptions(subs);
+    res.json({ ok: true, revokedUid: cleanUid });
+  });
+  app2.post("/api/ai/lead-summary", async (req, res) => {
+    if (!ai) {
+      res.status(503).json({
+        ok: false,
+        error: "Gemini AI service is not configured on the server (missing GEMINI_API_KEY)."
+      });
+      return;
+    }
+    const { uid, lead, notes, agencyName, senderName, offerSummary } = req.body;
+    if (!getActiveSubscription(uid)) {
+      res.status(402).json({
+        ok: false,
+        requiresUpgrade: true,
+        error: "Active paid plan (\u20B999/week or \u20B9199/month) verified on server is required for AI Lead Audit & Ice-Breakers."
+      });
+      return;
+    }
+    if (!lead || !lead.name) {
+      res.status(400).json({ ok: false, error: "Business lead details are required." });
+      return;
+    }
+    const missingAssets = [];
+    if (!lead.hasWebsite) missingAssets.push("No official website");
+    if (!lead.hasPhone) missingAssets.push("No phone number on Google Maps");
+    if (!lead.hasOpeningHours) missingAssets.push("Missing opening hours");
+    if ((lead.photosCount ?? 0) < 3) missingAssets.push(`Only ${lead.photosCount ?? 0} listing photos`);
+    if (lead.gmbMissingChecks && lead.gmbMissingChecks.length > 0) {
+      missingAssets.push(...lead.gmbMissingChecks);
+    }
+    if (lead.socialMissing && lead.socialMissing.length > 0) {
+      missingAssets.push(`Missing/unlinked socials: ${lead.socialMissing.join(", ")}`);
+    }
+    const prompt = [
+      `Business Name: ${lead.name}`,
+      `Category: ${lead.category || "Local Business"}`,
+      `Location: ${lead.shortAddress || "Local area"}`,
+      `Priority Score: ${lead.priorityScore ?? "N/A"}/100`,
+      `Rating: ${lead.rating !== null && lead.rating !== void 0 ? `${lead.rating.toFixed(1)} stars (${lead.userRatingCount ?? 0} reviews)` : `Unrated (${lead.userRatingCount ?? 0} reviews)`}`,
+      `GMB Status: ${lead.gmbStatusLabel || "Audited"}`,
+      `Website URL: ${lead.websiteUri || "NONE (Missing Website)"}`,
+      `Missing Digital Assets / Gaps: ${missingAssets.length > 0 ? missingAssets.join("; ") : "Minimal profile gaps (website & core GBP info present)"}`,
+      `Agency User Notes: ${notes?.trim() ? notes.trim() : "No manual call/CRM notes added yet."}`,
+      `Pitching Agency: ${agencyName || "Digital Agency"} (${senderName || "Team"}) offering ${offerSummary || "websites, GMB SEO, and social growth"}.`
+    ].join("\n");
+    try {
+      const response = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: `You are a sharp B2B local-agency sales strategist. Summarize the business prospect audit and any CRM notes into: (1) summary: 2 concise, high-signal sentences highlighting the highest-leverage opportunity and key context from notes (if any); (2) iceBreaker: 1-2 natural, friendly, conversational sentences directly referencing the business name, category, and specific missing digital assets (for example: "I noticed you don't have a website for your dental clinic yet, and we can help you launch a fast mobile site that turns Google Maps views into bookings."); (3) recommendedService: a short 2-4 word service label to lead with (e.g. "Website Design", "GMB Optimization", "Social Media Setup", "Review Growth"). Keep tone human, direct, and clean.`,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: {
+                type: Type.STRING,
+                description: "Concise 2-sentence audit & CRM notes summary."
+              },
+              iceBreaker: {
+                type: Type.STRING,
+                description: "Natural 1-2 sentence opening pitch line referencing missing digital assets."
+              },
+              recommendedService: {
+                type: Type.STRING,
+                description: "Short label for top recommended service."
+              }
+            },
+            required: ["summary", "iceBreaker", "recommendedService"]
+          }
+        }
+      });
+      const raw = (response.text ?? "{}").trim();
+      const parsed = JSON.parse(raw);
+      res.json({
+        ok: true,
+        summary: parsed.summary || "Audit summary generated.",
+        iceBreaker: parsed.iceBreaker || `I noticed ${lead.name} has room to grow its local online presence, and I would love to share a quick idea.`,
+        recommendedService: parsed.recommendedService || "Digital Growth Audit"
+      });
+    } catch (err) {
+      if (isGeminiQuotaError(err)) {
+        res.status(429).json({
+          ok: false,
+          quotaExceeded: true,
+          error: "Gemini API rate limit or quota reached. Please wait a moment or check your API key billing/quota in Settings > Secrets."
+        });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Unable to generate AI lead summary right now."
+      });
+    }
+  });
+  app2.post("/api/enrich/social", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    const { uid, websiteUri, businessName, category, address, tzOffsetMinutes } = req.body;
+    const resolvedUid = verifiedUser?.uid || (typeof uid === "string" ? uid.trim() : "");
+    const hasPaid = Boolean(getActiveSubscription(resolvedUid));
+    const hasFreeAccess = hasActiveFreeEnrichmentAccess(
+      resolvedUid,
+      normalizeTzOffsetMinutes(tzOffsetMinutes)
+    );
+    if (!hasPaid && !hasFreeAccess) {
+      res.status(402).json({
+        ok: false,
+        requiresUpgrade: true,
+        error: "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (\u20B999/week or \u20B9199/month)."
+      });
+      return;
+    }
+    const parsedUrl = websiteUri && typeof websiteUri === "string" ? validatePublicHttpUrl(websiteUri) : null;
+    if (!parsedUrl && !businessName?.trim()) {
+      res.status(400).json({
+        ok: false,
+        error: "Provide either a website URL or businessName for multi-engine enrichment."
+      });
+      return;
+    }
+    let websiteReachable = false;
+    let ownerName = null;
+    let ownerRole = null;
+    let ownerEmail = null;
+    let discoveredWebsite = parsedUrl ? parsedUrl.toString() : null;
+    let discoveredPhotoUri = null;
+    const emailMap = /* @__PURE__ */ new Map();
+    const socials = {
+      instagram: null,
+      facebook: null,
+      linkedin: null,
+      youtube: null,
+      x: null
+    };
+    const sourcesMap = /* @__PURE__ */ new Map();
+    const mergeSocials = (s) => {
+      if (!socials.instagram && s.instagram) socials.instagram = s.instagram;
+      if (!socials.facebook && s.facebook) socials.facebook = s.facebook;
+      if (!socials.linkedin && s.linkedin) socials.linkedin = s.linkedin;
+      if (!socials.youtube && s.youtube) socials.youtube = s.youtube;
+      if (!socials.x && s.x) socials.x = s.x;
+    };
+    const crawlTarget = async (targetUrl) => {
+      const homeHtml = await fetchUrlWithTimeout(targetUrl.toString(), 4800);
+      if (!homeHtml) return;
+      websiteReachable = true;
+      if (!discoveredPhotoUri) {
+        discoveredPhotoUri = extractPreviewImageFromHtml(homeHtml, targetUrl);
+      }
+      sourcesMap.set(targetUrl.toString(), {
+        title: `${businessName || targetUrl.hostname} Website`,
+        url: targetUrl.toString(),
+        engine: "Official Website"
+      });
+      const homeData = extractSocialsAndEmail(homeHtml);
+      homeData.emails.forEach((e) => emailMap.set(e.toLowerCase(), true));
+      mergeSocials(homeData.socials);
+      if (!ownerName) {
+        const ownerFromHome = extractOwnerCandidateFromHtml(homeHtml);
+        if (ownerFromHome.ownerName) {
+          ownerName = ownerFromHome.ownerName;
+          ownerRole = ownerFromHome.ownerRole;
+        }
+      }
+      const subUrls = discoverInternalContactUrls(targetUrl, homeHtml);
+      const subPages = await Promise.all(
+        subUrls.map(async (u) => ({ url: u, html: await fetchUrlWithTimeout(u, 3800) }))
+      );
+      for (const page of subPages) {
+        if (!page.html) continue;
+        const subData = extractSocialsAndEmail(page.html);
+        subData.emails.forEach((e) => emailMap.set(e.toLowerCase(), true));
+        mergeSocials(subData.socials);
+        if (!ownerName) {
+          const ownerFromSub = extractOwnerCandidateFromHtml(page.html);
+          if (ownerFromSub.ownerName) {
+            ownerName = ownerFromSub.ownerName;
+            ownerRole = ownerFromSub.ownerRole;
+          }
+        }
+        if (subData.emails.length > 0) {
+          sourcesMap.set(page.url, {
+            title: "Contact / About Page",
+            url: page.url,
+            engine: "Website Subpage"
+          });
+        }
+      }
+    };
+    const crawlTask = async () => {
+      if (!parsedUrl) return;
+      await crawlTarget(parsedUrl);
+    };
+    const ddgTask = async () => {
+      if (!businessName?.trim()) return;
+      const cityHint = address?.split(",").slice(-2, -1)[0]?.trim() || address?.split(",")[0]?.trim() || "";
+      const q = `${businessName.trim()} ${cityHint} owner`.trim();
+      const ddg = await searchDuckDuckGoHtml(q);
+      ddg.emails.forEach((e) => emailMap.set(e.toLowerCase(), true));
+      mergeSocials(ddg.socials);
+      const snippetCorpus = ddg.results.map((r) => `${r.title} \u2014 ${r.snippet}`).join("\n");
+      if (!ownerName) {
+        for (const r of ddg.results) {
+          const liOwner = r.title.match(
+            /^([A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+){1,2})\s*[-–|]\s*(?:Company\s+)?(Owner|Founder|Co-Founder|CEO|Managing Director|Director|Partner|Principal|President|Dentist|Doctor)/i
+          );
+          if (liOwner?.[1]) {
+            ownerName = liOwner[1].trim();
+            ownerRole = liOwner[2]?.trim() || "Owner";
+            break;
+          }
+        }
+      }
+      if (!ownerName && snippetCorpus) {
+        const candidate = extractOwnerCandidateFromHtml(snippetCorpus);
+        if (candidate.ownerName) {
+          ownerName = candidate.ownerName;
+          ownerRole = candidate.ownerRole;
+        }
+      }
+      ddg.results.slice(0, 5).forEach((r) => {
+        const lower = r.url.toLowerCase();
+        const engine = lower.includes("bing.com") ? "Bing" : lower.includes("linkedin.com") ? "LinkedIn (Web)" : "DuckDuckGo / Web";
+        sourcesMap.set(r.url, { title: r.title, url: r.url, engine });
+        if (!discoveredWebsite && !lower.includes("yelp.") && !lower.includes("facebook.") && !lower.includes("instagram.") && !lower.includes("linkedin.") && !lower.includes("yellowpages.") && !lower.includes("mapquest.") && !lower.includes("youtube.")) {
+          const validSite = validatePublicHttpUrl(r.url);
+          if (validSite) discoveredWebsite = validSite.origin;
+        }
+      });
+    };
+    let searchGroundingLimited = Date.now() < googleSearchCooldownUntil;
+    const googleSearchTask = async () => {
+      if (!ai || !businessName?.trim() || Date.now() < googleSearchCooldownUntil) {
+        return;
+      }
+      try {
+        const domainHint = parsedUrl ? parsedUrl.hostname : "unknown";
+        const prompt = `Find real, publicly available owner & contact details across Google Search, Bing, LinkedIn, official website, and business directories for:
+Business: ${businessName.trim()}
+Category: ${category || "Local Business"}
+Address/Area: ${address || "Local"}
+Known Website: ${parsedUrl ? parsedUrl.toString() : "None listed"} (Domain: ${domainHint})
+
+Return ONLY valid JSON with these keys:
+{
+  "ownerName": string | null,
+  "ownerRole": string | null,
+  "ownerEmail": string | null,
+  "emails": string[],
+  "officialWebsite": string | null,
+  "instagram": string | null,
+  "facebook": string | null,
+  "linkedin": string | null,
+  "youtube": string | null,
+  "x": string | null
+}
+Rules: ONLY include facts and email addresses actually verified in search results. Never guess or fabricate an email.`;
+        const gRes = await ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }]
+          }
+        });
+        const rawText = gRes.text ?? "";
+        const parsed = extractJsonObjectFromText(rawText);
+        if (parsed) {
+          if (!ownerName && parsed.ownerName && typeof parsed.ownerName === "string") {
+            ownerName = parsed.ownerName.trim();
+            ownerRole = typeof parsed.ownerRole === "string" && parsed.ownerRole.trim() ? parsed.ownerRole.trim() : "Owner / Decision Maker";
+          }
+          if (parsed.ownerEmail && typeof parsed.ownerEmail === "string" && !isNoiseEmail(parsed.ownerEmail)) {
+            ownerEmail = parsed.ownerEmail.toLowerCase().trim();
+            emailMap.set(ownerEmail, true);
+          }
+          if (Array.isArray(parsed.emails)) {
+            parsed.emails.forEach((e) => {
+              if (typeof e === "string" && !isNoiseEmail(e)) {
+                emailMap.set(e.toLowerCase().trim(), true);
+              }
+            });
+          }
+          if (!discoveredWebsite && parsed.officialWebsite) {
+            const validSite = validatePublicHttpUrl(parsed.officialWebsite);
+            if (validSite) discoveredWebsite = validSite.toString();
+          }
+          mergeSocials({
+            instagram: parsed.instagram ?? null,
+            facebook: parsed.facebook ?? null,
+            linkedin: parsed.linkedin ?? null,
+            youtube: parsed.youtube ?? null,
+            x: parsed.x ?? null
+          });
+        } else if (rawText) {
+          const fallback = extractSocialsAndEmail(rawText);
+          fallback.emails.forEach((e) => emailMap.set(e.toLowerCase(), true));
+          mergeSocials(fallback.socials);
+        }
+        const chunks = gRes.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+        for (const chunk of chunks) {
+          const uri = chunk?.web?.uri;
+          const title = chunk?.web?.title;
+          if (uri && !sourcesMap.has(uri)) {
+            sourcesMap.set(uri, {
+              title: title || "Search Source",
+              url: uri,
+              engine: "Google Search"
+            });
+          }
+        }
+      } catch (err) {
+        if (isGeminiQuotaError(err)) {
+          googleSearchCooldownUntil = Date.now() + 5 * 60 * 1e3;
+          searchGroundingLimited = true;
+        }
+      }
+    };
+    let linkedinProfiles = [];
+    let linkedinCompanyUrl = null;
+    const linkedinTask = async () => {
+      if (!businessName?.trim()) return;
+      const liResult = await discoverLinkedInDecisionMakers({
+        businessName: businessName.trim(),
+        category,
+        address,
+        websiteDomain: parsedUrl ? parsedUrl.hostname : null,
+        searchDdg: searchDuckDuckGoHtml,
+        ai,
+        canUseGeminiSearch: Date.now() >= googleSearchCooldownUntil,
+        onGeminiQuotaHit: () => {
+          googleSearchCooldownUntil = Date.now() + 5 * 60 * 1e3;
+          searchGroundingLimited = true;
+        }
+      });
+      linkedinProfiles = liResult.profiles;
+      linkedinCompanyUrl = liResult.companyLinkedInUrl;
+      if (liResult.quotaLimited) {
+        searchGroundingLimited = true;
+      }
+      if (liResult.primaryDecisionMaker) {
+        const primary = liResult.primaryDecisionMaker;
+        if (!ownerName || primary.confidence === "high") {
+          ownerName = primary.name;
+          ownerRole = primary.role;
+        }
+        if (!socials.linkedin) {
+          socials.linkedin = liResult.companyLinkedInUrl || primary.profileUrl;
+        }
+      } else if (!socials.linkedin && liResult.companyLinkedInUrl) {
+        socials.linkedin = liResult.companyLinkedInUrl;
+      }
+      liResult.sources.forEach((src) => {
+        if (!sourcesMap.has(src.url)) {
+          sourcesMap.set(src.url, src);
+        }
+      });
+    };
+    await Promise.all([crawlTask(), ddgTask(), googleSearchTask(), linkedinTask()]);
+    if (!parsedUrl && discoveredWebsite && !websiteReachable) {
+      const discoveredParsed = validatePublicHttpUrl(discoveredWebsite);
+      if (discoveredParsed) {
+        await crawlTarget(discoveredParsed);
+      }
+    }
+    const allEmails = Array.from(emailMap.keys()).sort(
+      (a, b) => scoreEmailLikelihood(b, ownerName) - scoreEmailLikelihood(a, ownerName)
+    );
+    if (!ownerEmail && allEmails.length > 0) {
+      ownerEmail = allEmails[0];
+    }
+    res.json({
+      ok: true,
+      websiteReachable,
+      searchGroundingLimited,
+      ownerName,
+      ownerRole,
+      ownerEmail,
+      email: ownerEmail || allEmails[0] || null,
+      emails: allEmails.slice(0, 8),
+      discoveredWebsite,
+      discoveredPhotoUri,
+      linkedinCompanyUrl,
+      linkedinProfiles,
+      socials,
+      searchSources: Array.from(sourcesMap.values()).slice(0, 10)
+    });
+  });
+  const PLACES_API_KEY = process.env.GOOGLE_PLACES_API_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || "";
+  app2.get("/api/places/autocomplete", async (req, res) => {
+    try {
+      const input = String(req.query.input || "").trim();
+      if (!input || input.length < 2) {
+        res.json({ suggestions: [] });
+        return;
+      }
+      if (PLACES_API_KEY) {
+        try {
+          const response = await fetch("https://places.googleapis.com/v1/places:autocomplete", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Goog-Api-Key": PLACES_API_KEY
+            },
+            body: JSON.stringify({ input })
+          });
+          const data = await response.json();
+          if (response.ok && Array.isArray(data?.suggestions) && data.suggestions.length > 0) {
+            res.json(data);
+            return;
+          }
+        } catch {
+        }
+      }
+      try {
+        const photonResp = await fetch(
+          `https://photon.komoot.io/api/?q=${encodeURIComponent(input)}&limit=6`,
+          { headers: { "User-Agent": "LeadFind-AgencyScanner/1.0" } }
+        );
+        if (photonResp.ok) {
+          const photonData = await photonResp.json();
+          const suggestions = (photonData.features ?? []).map((f) => {
+            const coords = f.geometry?.coordinates;
+            const props = f.properties;
+            if (!coords || coords.length < 2 || !props?.name) return null;
+            const parts = Array.from(
+              new Set(
+                [props.name, props.city, props.state, props.country].filter(
+                  (p) => Boolean(p && p.trim())
+                )
+              )
+            );
+            const label = parts.join(", ");
+            const [lng, lat] = coords;
+            return {
+              placePrediction: {
+                placeId: `osm:${lat.toFixed(6)},${lng.toFixed(6)}:${label}`,
+                text: { text: label }
+              }
+            };
+          }).filter(Boolean);
+          if (suggestions.length > 0) {
+            res.json({ suggestions });
+            return;
+          }
+        }
+      } catch {
+      }
+      try {
+        const nomResp = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(input)}&limit=6`,
+          {
+            headers: {
+              "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
+              Accept: "application/json"
+            }
+          }
+        );
+        if (nomResp.ok) {
+          const rows = await nomResp.json();
+          const suggestions = (Array.isArray(rows) ? rows : []).map((r) => {
+            const lat = Number(r.lat);
+            const lng = Number(r.lon);
+            const label = (r.display_name || "").split(",").slice(0, 3).join(",").trim();
+            if (!Number.isFinite(lat) || !Number.isFinite(lng) || !label) return null;
+            return {
+              placePrediction: {
+                placeId: `osm:${lat.toFixed(6)},${lng.toFixed(6)}:${label}`,
+                text: { text: label }
+              }
+            };
+          }).filter(Boolean);
+          res.json({ suggestions });
+          return;
+        }
+      } catch {
+      }
+      res.json({ suggestions: [] });
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+  app2.get("/api/places/photo", async (req, res) => {
+    try {
+      const name = String(req.query.name || "");
+      if (!name) {
+        res.status(400).send("Missing name");
+        return;
+      }
+      const maxWidthPx = Number(req.query.maxWidthPx) || 640;
+      const url = `https://places.googleapis.com/v1/${name}/media?maxWidthPx=${maxWidthPx}&key=${PLACES_API_KEY}`;
+      const photoResp = await fetch(url);
+      if (!photoResp.ok) {
+        res.status(photoResp.status).send("Photo fetch failed");
+        return;
+      }
+      const contentType = photoResp.headers.get("content-type") || "image/jpeg";
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      const buffer = Buffer.from(await photoResp.arrayBuffer());
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).send(String(err));
+    }
+  });
+  app2.get("/api/places/details", async (req, res) => {
+    try {
+      const placeId = String(req.query.placeId || "").trim();
+      if (!placeId) {
+        res.status(400).json({ error: "placeId is required" });
+        return;
+      }
+      if (placeId.startsWith("osm:")) {
+        const rest = placeId.slice(4);
+        const firstColon = rest.indexOf(":");
+        const coordsPart = firstColon >= 0 ? rest.slice(0, firstColon) : rest;
+        const label = firstColon >= 0 ? rest.slice(firstColon + 1) : "";
+        const [latStr, lngStr] = coordsPart.split(",");
+        const lat = Number(latStr);
+        const lng = Number(lngStr);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          const delta = 0.09;
+          res.json({
+            id: placeId,
+            formattedAddress: label || void 0,
+            displayName: label ? { text: label } : void 0,
+            location: { latitude: lat, longitude: lng },
+            viewport: {
+              low: { latitude: lat - delta, longitude: lng - delta },
+              high: { latitude: lat + delta, longitude: lng + delta }
+            }
+          });
+          return;
+        }
+      }
+      const response = await fetch(
+        `https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`,
+        {
+          headers: {
+            "X-Goog-Api-Key": PLACES_API_KEY,
+            "X-Goog-FieldMask": "id,displayName,formattedAddress,location,viewport"
+          }
+        }
+      );
+      const data = await response.json();
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+  app2.post("/api/places/search-text", async (req, res) => {
+    try {
+      const { textQuery, locationBias, locationRestriction, includedType, minRating, openNow, maxResultCount } = req.body || {};
+      const requestBody = {
+        textQuery: String(textQuery || "local business").trim(),
+        maxResultCount: Math.min(Number(maxResultCount) || 10, 20),
+        languageCode: "en"
+      };
+      if (includedType) requestBody.includedType = includedType;
+      if (minRating) requestBody.minRating = Number(minRating);
+      if (openNow) requestBody.openNow = Boolean(openNow);
+      if (locationBias) requestBody.locationBias = locationBias;
+      if (locationRestriction) requestBody.locationRestriction = locationRestriction;
+      const response = await fetch("https://places.googleapis.com/v1/places:searchText", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": PLACES_API_KEY,
+          "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,places.location,places.viewport,places.rating,places.userRatingCount,places.websiteUri,places.nationalPhoneNumber,places.internationalPhoneNumber,places.regularOpeningHours,places.photos,places.primaryType,places.types,places.googleMapsUri,places.businessStatus"
+        },
+        body: JSON.stringify(requestBody)
+      });
+      const data = await response.json();
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+  app2.post("/api/search/multi-engine", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    const { uid, searchToken, query, locationLabel, lat, lng, tzOffsetMinutes } = req.body;
+    const resolvedUid = verifiedUser?.uid || (typeof uid === "string" ? uid.trim() : "");
+    const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
+    if (!consumeValidSearchToken(searchToken)) {
+      const rateKey = resolvedUid ? `uid:${resolvedUid}` : `ip:${getClientIp(req)}`;
+      const limitCheck = consumeSearchRateLimit(
+        rateKey,
+        isPaidUser,
+        normalizeTzOffsetMinutes(tzOffsetMinutes)
+      );
+      if (!limitCheck.allowed) {
+        res.status(429).json({
+          ok: false,
+          dailyLimitReached: Boolean(limitCheck.dailyLimitReached),
+          rateLimited: !limitCheck.dailyLimitReached,
+          retryAfterSeconds: limitCheck.retryAfterSeconds,
+          nextResetAt: limitCheck.nextResetAt,
+          freeSearchesUsed: limitCheck.freeSearchesUsed,
+          freeSearchesRemaining: limitCheck.freeSearchesRemaining,
+          error: limitCheck.dailyLimitReached ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now." : "Search temporarily paused due to high scan activity. Please try again in a few minutes."
+        });
+        return;
+      }
+    }
+    const trimmedQuery = (query || "").trim();
+    const trimmedLoc = (locationLabel || "").trim();
+    if (!trimmedQuery) {
+      res.status(400).json({ ok: false, error: "Search query is required." });
+      return;
+    }
+    const collected = [];
+    const seenNames = /* @__PURE__ */ new Set();
+    const addCandidate = (item) => {
+      const cleanName = (item.name || "").trim();
+      if (!cleanName || cleanName.length < 2) return;
+      const norm = cleanName.toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (!norm || seenNames.has(norm)) return;
+      seenNames.add(norm);
+      collected.push({ ...item, name: cleanName });
+    };
+    let searchGroundingLimited = Date.now() < googleSearchCooldownUntil;
+    const geminiDiscoveryTask = async () => {
+      if (!ai || Date.now() < googleSearchCooldownUntil) return;
+      try {
+        const prompt = `Search across Bing Maps, Google Web Search, YellowPages, Justdial, Yelp, and local business directories for up to 8 real "${trimmedQuery}" businesses in "${trimmedLoc || "nearby area"}".
+Focus especially on finding local businesses, their owners/founders if listed, public contact emails, phone numbers, addresses, and whether they have an official website or not.
+Return ONLY a JSON array of objects:
+[
+  {
+    "name": string,
+    "category": string,
+    "address": string,
+    "phone": string | null,
+    "website": string | null,
+    "ownerName": string | null,
+    "ownerEmail": string | null,
+    "email": string | null,
+    "rating": number | null,
+    "reviewCount": number,
+    "sourceEngine": "Bing Maps & Web" | "Google Web Search" | "Business Directory",
+    "sourceUrl": string | null
+  }
+]
+Never invent businesses, phone numbers, or emails. Set website/email/ownerName to null if not publicly verified.`;
+        const gRes = await ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }]
+          }
+        });
+        const parsed = extractJsonArrayFromText(gRes.text ?? "");
+        parsed.forEach((entry) => {
+          if (entry && typeof entry.name === "string") {
+            addCandidate(entry);
+          }
+        });
+      } catch (err) {
+        if (isGeminiQuotaError(err)) {
+          googleSearchCooldownUntil = Date.now() + 5 * 60 * 1e3;
+          searchGroundingLimited = true;
+        }
+      }
+    };
+    const osmTask = async () => {
+      try {
+        const osmUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+          `${trimmedQuery} ${trimmedLoc}`
+        )}&format=jsonv2&addressdetails=1&extratags=1&limit=6`;
+        const r = await fetch(osmUrl, {
+          headers: {
+            "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
+            Accept: "application/json"
+          }
+        });
+        if (!r.ok) return;
+        const rows = await r.json();
+        if (!Array.isArray(rows)) return;
+        for (const row of rows) {
+          const tags = row.extratags ?? {};
+          const rawName = row.name || row.display_name?.split(",")[0] || "";
+          if (!rawName || rawName.toLowerCase() === trimmedLoc.toLowerCase()) continue;
+          const parsedLat = row.lat ? Number(row.lat) : null;
+          const parsedLng = row.lon ? Number(row.lon) : null;
+          addCandidate({
+            name: rawName,
+            category: tags.amenity || tags.shop || tags.office || row.type || trimmedQuery,
+            address: row.display_name || trimmedLoc,
+            lat: Number.isFinite(parsedLat) ? parsedLat : null,
+            lng: Number.isFinite(parsedLng) ? parsedLng : null,
+            phone: tags.phone || tags["contact:phone"] || null,
+            website: tags.website || tags["contact:website"] || null,
+            email: tags.email || tags["contact:email"] || null,
+            ownerName: tags.operator || null,
+            sourceEngine: "Bing / OpenStreetMap",
+            sourceUrl: `https://www.bing.com/maps?q=${encodeURIComponent(`${rawName} ${trimmedLoc}`)}`
+          });
+        }
+      } catch {
+      }
+    };
+    const ddgTask = async () => {
+      const ddg = await searchDuckDuckGoHtml(
+        `${trimmedQuery} ${trimmedLoc}`.trim()
+      );
+      for (const r of ddg.results.slice(0, 6)) {
+        const cleanTitle = r.title.split("|")[0]?.split(" - ")[0]?.trim();
+        if (!cleanTitle || cleanTitle.length > 80 || /^(top\s+\d+|the\s+best\s+\d+|best\s+\d+|\d+\s+best)/i.test(cleanTitle)) {
+          continue;
+        }
+        const lowerUrl = r.url.toLowerCase();
+        if (lowerUrl.includes("yelp.com/search") || lowerUrl.includes("expertise.com") || lowerUrl.includes("threebestrated.") || lowerUrl.includes("opencare.com")) {
+          continue;
+        }
+        const snippetEmail = extractSocialsAndEmail(`${r.snippet} ${r.url}`).emails[0] ?? null;
+        const phoneMatch = r.snippet.match(/(\+?\d[\d\s().-]{7,16}\d)/);
+        const ownerMatch = extractOwnerCandidateFromHtml(`${r.title} ${r.snippet}`);
+        addCandidate({
+          name: cleanTitle,
+          category: trimmedQuery,
+          address: trimmedLoc || "Local Area",
+          phone: phoneMatch?.[1] ?? null,
+          website: lowerUrl.includes("yelp.") || lowerUrl.includes("facebook.") || lowerUrl.includes("yellowpages.") || lowerUrl.includes("justdial.") ? null : r.url,
+          ownerName: ownerMatch.ownerName,
+          email: snippetEmail,
+          sourceEngine: "DuckDuckGo Search",
+          sourceUrl: r.url
+        });
+      }
+    };
+    await Promise.all([geminiDiscoveryTask(), osmTask(), ddgTask()]);
+    const baseLat = typeof lat === "number" ? lat : null;
+    const baseLng = typeof lng === "number" ? lng : null;
+    const leads = collected.slice(0, 10).map((item, idx) => {
+      const safeSlug = item.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 48);
+      const id = `multi_${safeSlug || "biz"}_${idx}`;
+      const cleanWebsite = item.website && validatePublicHttpUrl(item.website) ? validatePublicHttpUrl(item.website).toString() : null;
+      const cleanEmail = item.ownerEmail && !isNoiseEmail(item.ownerEmail) ? item.ownerEmail.toLowerCase().trim() : item.email && !isNoiseEmail(item.email) ? item.email.toLowerCase().trim() : null;
+      const emailList = [item.ownerEmail, item.email].filter((v) => typeof v === "string" && !isNoiseEmail(v)).map((v) => v.toLowerCase().trim()).filter((v, i, arr) => arr.indexOf(v) === i);
+      const angle = idx * 1.4;
+      const ring = 4e-3 + idx * 2e-3;
+      const offsetLat = typeof item.lat === "number" ? item.lat : baseLat !== null ? Number((baseLat + Math.cos(angle) * ring).toFixed(6)) : null;
+      const offsetLng = typeof item.lng === "number" ? item.lng : baseLng !== null ? Number((baseLng + Math.sin(angle) * ring).toFixed(6)) : null;
+      return {
+        id,
+        name: item.name,
+        category: item.category || trimmedQuery,
+        formattedAddress: item.address || trimmedLoc || "Address from web search",
+        shortAddress: item.address || trimmedLoc || "Web search listing",
+        lat: offsetLat,
+        lng: offsetLng,
+        phone: item.phone || null,
+        websiteUri: cleanWebsite,
+        rating: typeof item.rating === "number" ? item.rating : null,
+        userRatingCount: typeof item.reviewCount === "number" ? item.reviewCount : 0,
+        ownerName: item.ownerName || null,
+        ownerEmail: cleanEmail,
+        emails: emailList,
+        sourceEngine: item.sourceEngine || "Bing Maps & Web",
+        bingMapsUri: `https://www.bing.com/maps?q=${encodeURIComponent(
+          `${item.name} ${item.address || trimmedLoc}`
+        )}`,
+        sourceUrl: item.sourceUrl || null
+      };
+    });
+    res.json({
+      ok: true,
+      searchGroundingLimited,
+      leads
+    });
+  });
+  const handleSocialScrape = async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    const {
+      uid,
+      searchToken,
+      query,
+      subreddits,
+      platforms,
+      buyerIntentOnly = true,
+      tzOffsetMinutes
+    } = req.body;
+    const resolvedUid = verifiedUser?.uid || (typeof uid === "string" ? uid.trim() : "");
+    const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
+    let quotaMeta = {};
+    if (!consumeValidSearchToken(searchToken)) {
+      const rateKey = resolvedUid ? `uid:${resolvedUid}` : `ip:${getClientIp(req)}`;
+      const limitCheck = consumeSearchRateLimit(
+        rateKey,
+        isPaidUser,
+        normalizeTzOffsetMinutes(tzOffsetMinutes)
+      );
+      quotaMeta = {
+        freeSearchesUsed: limitCheck.freeSearchesUsed,
+        freeSearchesRemaining: limitCheck.freeSearchesRemaining,
+        nextResetAt: limitCheck.nextResetAt
+      };
+      if (!limitCheck.allowed) {
+        res.status(429).json({
+          ok: false,
+          dailyLimitReached: Boolean(limitCheck.dailyLimitReached),
+          rateLimited: !limitCheck.dailyLimitReached,
+          retryAfterSeconds: limitCheck.retryAfterSeconds,
+          nextResetAt: limitCheck.nextResetAt,
+          freeSearchesUsed: limitCheck.freeSearchesUsed,
+          freeSearchesRemaining: limitCheck.freeSearchesRemaining,
+          error: limitCheck.dailyLimitReached ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now." : "Search temporarily paused due to high scan activity. Please try again in a few minutes."
+        });
+        return;
+      }
+    }
+    const allowedPlatformSet = /* @__PURE__ */ new Set([
+      "reddit",
+      "hackernews",
+      "mastodon",
+      "devto",
+      "lemmy",
+      "web_social"
+    ]);
+    const requestedPlatforms = Array.isArray(platforms) && platforms.length > 0 ? platforms.filter((p) => allowedPlatformSet.has(p)) : ["reddit", "hackernews", "mastodon", "devto", "lemmy", "web_social"];
+    const activePlatforms = new Set(
+      requestedPlatforms.length > 0 ? requestedPlatforms : ["reddit"]
+    );
+    const sanitizedSubreddits = (Array.isArray(subreddits) ? subreddits : []).map((s) => String(s || "").trim().replace(/^\/?r\//i, "").replace(/[^a-zA-Z0-9_]/g, "")).filter((s) => s.length >= 2 && s.length <= 32).filter((s, idx, arr) => arr.indexOf(s) === idx).slice(0, 8);
+    const activeSubreddits = sanitizedSubreddits.length > 0 ? sanitizedSubreddits : DEFAULT_REDDIT_SUBREDDITS;
+    const trimmedQuery = (query || "").trim();
+    const queryTokens = trimmedQuery.toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
+    const sourcesUsedSet = /* @__PURE__ */ new Set();
+    const rssTask = activePlatforms.has("reddit") ? (async () => {
+      const list = await fetchCombinedSubredditRssPosts(activeSubreddits);
+      if (list.length > 0) sourcesUsedSet.add("Reddit Live RSS");
+      return list;
+    })() : Promise.resolve([]);
+    const singleSubForPullPush = sanitizedSubreddits.length === 1 ? sanitizedSubreddits[0] : void 0;
+    const pullPushTask = activePlatforms.has("reddit") ? (async () => {
+      const effectiveQuery = trimmedQuery || (buyerIntentOnly ? "looking to hire website OR seo OR marketing agency" : "");
+      if (!effectiveQuery && !singleSubForPullPush) return [];
+      const rows = await fetchPullPushPosts(effectiveQuery, singleSubForPullPush);
+      if (rows.length > 0) sourcesUsedSet.add("Reddit PullPush");
+      return rows;
+    })() : Promise.resolve([]);
+    const ddgRedditTask = activePlatforms.has("reddit") && trimmedQuery ? (async () => {
+      const subScope = sanitizedSubreddits.length > 0 && sanitizedSubreddits.length <= 3 ? sanitizedSubreddits.map((s) => `site:reddit.com/r/${s}`).join(" OR ") : "site:reddit.com";
+      const searchQ = `(${subScope}) ${trimmedQuery} ("looking to hire" OR "[Hiring]" OR "need a website" OR "looking for an agency")`;
+      const ddg = await searchDuckDuckGoHtml(searchQ);
+      const list = [];
+      for (const r of ddg.results) {
+        if (!r.url.toLowerCase().includes("reddit.com/r/")) continue;
+        const subMatch = r.url.match(/reddit\.com\/r\/([a-zA-Z0-9_]+)/i);
+        const subName = subMatch?.[1] || "reddit";
+        if (sanitizedSubreddits.length > 0 && !sanitizedSubreddits.some((s) => s.toLowerCase() === subName.toLowerCase())) {
+          continue;
+        }
+        list.push({
+          id: `ddg_${crypto.createHash("md5").update(r.url).digest("hex").slice(0, 12)}`,
+          platform: "reddit",
+          platformLabel: "Reddit",
+          title: r.title.replace(/\s*:\s*r\/\w+\s*$/i, "").trim(),
+          selftext: r.snippet,
+          author: "reddit_thread",
+          subreddit: subName,
+          permalink: r.url,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          score: 1,
+          numComments: 0,
+          source: "Reddit Web Index"
+        });
+      }
+      if (list.length > 0) sourcesUsedSet.add("Reddit Web Index");
+      return list;
+    })() : Promise.resolve([]);
+    const hnTask = activePlatforms.has("hackernews") ? fetchHackerNewsPosts(trimmedQuery).then((rows) => {
+      if (rows.length > 0) sourcesUsedSet.add("Hacker News");
+      return rows;
+    }) : Promise.resolve([]);
+    const mastodonTask = activePlatforms.has("mastodon") ? fetchMastodonTagPosts(trimmedQuery).then((rows) => {
+      if (rows.length > 0) sourcesUsedSet.add("Mastodon");
+      return rows;
+    }) : Promise.resolve([]);
+    const devtoTask = activePlatforms.has("devto") ? fetchDevToPosts(trimmedQuery).then((rows) => {
+      if (rows.length > 0) sourcesUsedSet.add("Dev.to");
+      return rows;
+    }) : Promise.resolve([]);
+    const lemmyTask = activePlatforms.has("lemmy") ? fetchLemmyPosts(trimmedQuery).then((rows) => {
+      if (rows.length > 0) sourcesUsedSet.add("Lemmy");
+      return rows;
+    }) : Promise.resolve([]);
+    const webSocialTask = activePlatforms.has("web_social") ? fetchWebSocialPosts(trimmedQuery).then((rows) => {
+      if (rows.length > 0) sourcesUsedSet.add("X / LinkedIn Web Index");
+      return rows;
+    }) : Promise.resolve([]);
+    const [
+      rssPosts,
+      pullPushPosts,
+      ddgPosts,
+      hnPosts,
+      mastoPosts,
+      devtoPosts,
+      lemmyPosts,
+      webSocialPosts
+    ] = await Promise.all([
+      rssTask,
+      pullPushTask,
+      ddgRedditTask,
+      hnTask,
+      mastodonTask,
+      devtoTask,
+      lemmyTask,
+      webSocialTask
+    ]);
+    const seenKeys = /* @__PURE__ */ new Set();
+    const seenTitleSigs = /* @__PURE__ */ new Set();
+    const combinedRaw = [];
+    const addUniqueCandidate = (item) => {
+      const linkKey = item.permalink.toLowerCase().replace(/^https?:\/\/(old\.|www\.)?/, "").replace(/\/$/, "");
+      const titleKey = item.title.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 72);
+      const dedupeKey = linkKey.includes("/comments/") ? linkKey.split("/comments/")[1]?.split("/")[0] || linkKey : linkKey || titleKey;
+      if (!dedupeKey || seenKeys.has(dedupeKey)) return;
+      if (titleKey.length >= 24 && seenTitleSigs.has(titleKey)) return;
+      seenKeys.add(dedupeKey);
+      if (titleKey.length >= 24) seenTitleSigs.add(titleKey);
+      combinedRaw.push(item);
+    };
+    pullPushPosts.forEach(addUniqueCandidate);
+    ddgPosts.forEach(addUniqueCandidate);
+    hnPosts.forEach(addUniqueCandidate);
+    mastoPosts.forEach(addUniqueCandidate);
+    lemmyPosts.forEach(addUniqueCandidate);
+    devtoPosts.forEach(addUniqueCandidate);
+    webSocialPosts.forEach(addUniqueCandidate);
+    rssPosts.forEach(addUniqueCandidate);
+    const analyzedAll = combinedRaw.map(analyzeRedditPost);
+    const finalPosts = analyzedAll.filter((post) => {
+      if (buyerIntentOnly) {
+        if (!post.isHiringPost || post.isForHirePost || post.isInformationalOrNews) {
+          return false;
+        }
+      }
+      if (queryTokens.length > 0) {
+        const hay = `${post.title} ${post.selftext} ${post.subreddit}`.toLowerCase();
+        const matchesQuery = queryTokens.some((tok) => {
+          if (tok.length <= 4) {
+            const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            return new RegExp(`\\b${escaped}\\b`, "i").test(hay);
+          }
+          return hay.includes(tok);
+        });
+        if (!matchesQuery) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const activeSubSet = new Set(activeSubreddits.map((s) => s.toLowerCase()));
+    finalPosts.sort((a, b) => {
+      if (b.intentScore !== a.intentScore) {
+        return b.intentScore - a.intentScore;
+      }
+      const aInSub = a.platform === "reddit" && activeSubSet.has(a.subreddit.toLowerCase()) ? 1 : 0;
+      const bInSub = b.platform === "reddit" && activeSubSet.has(b.subreddit.toLowerCase()) ? 1 : 0;
+      if (bInSub !== aInSub) {
+        return bInSub - aInSub;
+      }
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+    res.json({
+      ok: true,
+      posts: finalPosts.slice(0, 60),
+      sourcesUsed: Array.from(sourcesUsedSet),
+      subredditsScanned: activeSubreddits,
+      ...quotaMeta
+    });
+  };
+  app2.post("/api/reddit/scrape", handleSocialScrape);
+  app2.post("/api/social/scrape", handleSocialScrape);
+  app2.post("/api/outreach/email", async (req, res) => {
+    const {
+      uid,
+      provider,
+      to,
+      subject,
+      body,
+      leadName,
+      config
+    } = req.body;
+    if (!getActiveSubscription(uid)) {
+      res.status(402).json({
+        ok: false,
+        requiresUpgrade: true,
+        error: "Active paid plan (\u20B999/week or \u20B9199/month) verified on server is required for Email API outreach."
+      });
+      return;
+    }
+    if (!to || !subject || !body) {
+      res.status(400).json({ ok: false, error: "Recipient email, subject, and body are required." });
+      return;
+    }
+    if (provider === "resend") {
+      const apiKey = config?.resendApiKey?.trim();
+      const from = config?.fromEmail?.trim();
+      if (!apiKey || !from) {
+        res.status(400).json({
+          ok: false,
+          error: "Resend API key and verified From Email are required in Integrations."
+        });
+        return;
+      }
+      try {
+        const resendPayload = {
+          from,
+          to: [to.trim()],
+          subject,
+          text: body
+        };
+        if (config?.replyTo?.trim()) {
+          resendPayload.reply_to = config.replyTo.trim();
+        }
+        const r = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(resendPayload)
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          res.status(r.status).json({
+            ok: false,
+            error: data.message || `Resend returned status ${r.status}`
+          });
+          return;
+        }
+        res.json({ ok: true, provider: "resend", messageId: data.id ?? "sent" });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to connect to Resend API."
+        });
+        return;
+      }
+    }
+    if (provider === "custom_webhook") {
+      const parsedWebhook = config?.webhookUrl ? validatePublicHttpUrl(config.webhookUrl) : null;
+      if (!parsedWebhook) {
+        res.status(400).json({ ok: false, error: "Valid public Email Webhook URL is required." });
+        return;
+      }
+      try {
+        const headers = { "Content-Type": "application/json" };
+        if (config?.webhookToken?.trim()) {
+          headers.Authorization = `Bearer ${config.webhookToken.trim()}`;
+        }
+        const r = await fetch(parsedWebhook.toString(), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            channel: "email",
+            to: to.trim(),
+            fromEmail: config?.fromEmail?.trim() || void 0,
+            subject,
+            body,
+            leadName
+          })
+        });
+        if (!r.ok) {
+          const text = await r.text().catch(() => "");
+          res.status(r.status).json({
+            ok: false,
+            error: text || `Webhook returned status ${r.status}`
+          });
+          return;
+        }
+        res.json({ ok: true, provider: "custom_webhook", messageId: "webhook_dispatched" });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to reach custom email webhook."
+        });
+        return;
+      }
+    }
+    res.status(400).json({ ok: false, error: "Unsupported email provider selected." });
+  });
+  app2.post("/api/outreach/whatsapp", async (req, res) => {
+    const {
+      uid,
+      provider,
+      toPhone,
+      message,
+      leadName,
+      config
+    } = req.body;
+    if (!getActiveSubscription(uid)) {
+      res.status(402).json({
+        ok: false,
+        requiresUpgrade: true,
+        error: "Active paid plan (\u20B999/week or \u20B9199/month) verified on server is required for WhatsApp API outreach."
+      });
+      return;
+    }
+    if (!toPhone || !message) {
+      res.status(400).json({ ok: false, error: "Phone number and message are required." });
+      return;
+    }
+    const normalizedDigits = toPhone.replace(/[^\d]/g, "");
+    if (normalizedDigits.length < 7) {
+      res.status(400).json({ ok: false, error: "Valid phone number with country code is required." });
+      return;
+    }
+    if (provider === "meta_cloud") {
+      const phoneNumberId = config?.phoneNumberId?.trim();
+      const accessToken = config?.accessToken?.trim();
+      if (!phoneNumberId || !accessToken) {
+        res.status(400).json({
+          ok: false,
+          error: "Meta Phone Number ID and Access Token are required in Integrations."
+        });
+        return;
+      }
+      try {
+        const r = await fetch(
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              messaging_product: "whatsapp",
+              to: normalizedDigits,
+              type: "text",
+              text: { body: message }
+            })
+          }
+        );
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          res.status(r.status).json({
+            ok: false,
+            error: data.error?.message || `WhatsApp API returned status ${r.status}`
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: "meta_cloud",
+          messageId: data.messages?.[0]?.id ?? "sent"
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to connect to WhatsApp Cloud API."
+        });
+        return;
+      }
+    }
+    if (provider === "custom_webhook") {
+      const parsedWebhook = config?.webhookUrl ? validatePublicHttpUrl(config.webhookUrl) : null;
+      if (!parsedWebhook) {
+        res.status(400).json({ ok: false, error: "Valid public WhatsApp Webhook URL is required." });
+        return;
+      }
+      try {
+        const headers = { "Content-Type": "application/json" };
+        if (config?.webhookToken?.trim()) {
+          headers.Authorization = `Bearer ${config.webhookToken.trim()}`;
+        }
+        const r = await fetch(parsedWebhook.toString(), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            channel: "whatsapp",
+            toPhone: normalizedDigits,
+            message,
+            leadName
+          })
+        });
+        if (!r.ok) {
+          const text = await r.text().catch(() => "");
+          res.status(r.status).json({
+            ok: false,
+            error: text || `Webhook returned status ${r.status}`
+          });
+          return;
+        }
+        res.json({ ok: true, provider: "custom_webhook", messageId: "webhook_dispatched" });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to reach WhatsApp webhook."
+        });
+        return;
+      }
+    }
+    res.status(400).json({ ok: false, error: "Unsupported WhatsApp provider selected." });
+  });
+  return app2;
+}
+
+// apiEntry.ts
+var app = createApiApp();
+function handler(req, res) {
+  const parsed = new URL(req.url || "/api", "http://localhost");
+  const forwardedPath = parsed.searchParams.get("__path");
+  if (forwardedPath !== null) {
+    parsed.searchParams.delete("__path");
+    const cleanPath = forwardedPath.replace(/^\/+/, "");
+    if (parsed.pathname === "/api" || parsed.pathname === "/api/" || parsed.pathname === "/api/index") {
+      parsed.pathname = cleanPath ? `/api/${cleanPath}` : "/api";
+    }
+  }
+  if (!parsed.pathname.startsWith("/api")) {
+    parsed.pathname = parsed.pathname.startsWith("/") ? `/api${parsed.pathname}` : `/api/${parsed.pathname}`;
+  }
+  const qs = parsed.searchParams.toString();
+  req.url = qs ? `${parsed.pathname}?${qs}` : parsed.pathname;
+  return app(
+    req,
+    res
+  );
+}
+export {
+  handler as default
+};

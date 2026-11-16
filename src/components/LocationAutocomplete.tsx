@@ -81,6 +81,29 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
         }
       }
 
+      // 1b. Handle synthetic osm: placeId immediately without extra roundtrip
+      if (lat === null && typeof placeId === 'string' && placeId.startsWith('osm:')) {
+        const rest = placeId.slice(4);
+        const firstColon = rest.indexOf(':');
+        const coordsPart = firstColon >= 0 ? rest.slice(0, firstColon) : rest;
+        const parsedLabel = firstColon >= 0 ? rest.slice(firstColon + 1) : '';
+        const [latStr, lngStr] = coordsPart.split(',');
+        const parsedLat = Number(latStr);
+        const parsedLng = Number(lngStr);
+        if (Number.isFinite(parsedLat) && Number.isFinite(parsedLng)) {
+          lat = parsedLat;
+          lng = parsedLng;
+          if (parsedLabel) label = parsedLabel;
+          const delta = 0.09;
+          viewport = {
+            south: parsedLat - delta,
+            west: parsedLng - delta,
+            north: parsedLat + delta,
+            east: parsedLng + delta,
+          };
+        }
+      }
+
       // 2. High-reliability fallback: Backend details proxy
       if (lat === null && placeId) {
         try {

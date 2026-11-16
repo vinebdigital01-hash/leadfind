@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { createApiApp } from '../server';
+import { createApiApp } from './apiApp';
 
 const app = createApiApp();
 
