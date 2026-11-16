@@ -608,13 +608,15 @@ export function useAuthAndAccount() {
         }));
       }
       if (!res.ok || !data.ok) {
+        const defaultMsg =
+          res.status === 429
+            ? 'Search temporarily paused due to high scan activity. Please try again in a few minutes.'
+            : `Search service unavailable (HTTP ${res.status}). Please try again in a moment.`;
         return {
           allowed: false,
           dailyLimitReached: Boolean(data.dailyLimitReached),
           nextResetAt: data.nextResetAt ?? searchQuota.nextResetAt,
-          error:
-            data.error ||
-            'Search temporarily paused due to high scan activity. Please try again in a few minutes.',
+          error: data.error || defaultMsg,
         };
       }
       return {

@@ -292,7 +292,7 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
   }
 
   const placeAttributions = (place.attributions ?? [])
-    .map((a) => a.provider || '')
+    .map((a: { provider?: string }) => a.provider || '')
     .filter(Boolean);
 
   return {

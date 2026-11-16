@@ -329,7 +329,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         }
         setScanError(
           authResult.error ||
-            'Search temporarily paused due to high scan activity. Please try again in a few minutes.'
+            'Unable to authorize search right now. Please try again in a moment.'
         );
         return;
       }
@@ -478,7 +478,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
             : [];
         const audited = googlePlaces
           .map(auditPlaceToLead)
-          .filter((item): item is BusinessLead => item !== null)
+          .filter((item: BusinessLead | null): item is BusinessLead => item !== null)
           .slice(0, 10);
 
         const multiLeads =
@@ -716,7 +716,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         }
         setRedditError(
           authResult.error ||
-            'Search temporarily paused due to high scan activity. Please try again in a few minutes.'
+            'Unable to authorize social search right now. Please try again in a moment.'
         );
         return;
       }

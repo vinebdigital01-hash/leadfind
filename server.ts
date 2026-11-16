@@ -1,5 +1,6 @@
 import express, { Request, Response } from 'express';
 import http from 'http';
+import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -24,9 +25,14 @@ const ai = process.env.GEMINI_API_KEY
     })
   : null;
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname =
+  typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')
+    ? path.dirname(fileURLToPath(import.meta.url))
+    : process.cwd();
 const PORT = Number(process.env.PORT) || 3000;
+const IS_SERVERLESS = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY
+);
 
 let googleSearchCooldownUntil = 0;
 
@@ -1223,7 +1229,9 @@ function extractJsonArrayFromText<T>(text: string): T[] {
   }
 }
 
-const DATA_DIR = path.resolve(__dirname, '.data');
+const DATA_DIR = IS_SERVERLESS
+  ? path.join(os.tmpdir(), 'leadfind-data')
+  : path.resolve(__dirname, '.data');
 const SUBSCRIPTIONS_FILE = path.join(DATA_DIR, 'subscriptions.json');
 const PAYMENT_REQUESTS_FILE = path.join(DATA_DIR, 'payment_requests.json');
 const SEARCH_RATE_LIMIT_FILE = path.join(DATA_DIR, 'search_rate_limits.json');
@@ -1231,18 +1239,31 @@ const FREE_DAILY_SEARCH_LIMIT = 3;
 const SEARCH_HOURLY_LIMIT = 10;
 const SEARCH_WINDOW_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const pendingSearchTokens = new Map<string, number>();
+const memoryJsonStores = new Map<string, Record<string, unknown>>();
+const consumedSearchNonces = new Set<string>();
 
 let FIREBASE_WEB_API_KEY = process.env.VITE_FIREBASE_API_KEY || '';
 try {
-  const fbCfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
-  if (fs.existsSync(fbCfgPath)) {
-    const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, 'utf8')) as { apiKey?: string };
-    if (fbCfg?.apiKey) FIREBASE_WEB_API_KEY = fbCfg.apiKey;
+  for (const baseDir of [__dirname, process.cwd()]) {
+    const fbCfgPath = path.resolve(baseDir, 'firebase-applet-config.json');
+    if (fs.existsSync(fbCfgPath)) {
+      const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, 'utf8')) as { apiKey?: string };
+      if (fbCfg?.apiKey) {
+        FIREBASE_WEB_API_KEY = fbCfg.apiKey;
+        break;
+      }
+    }
   }
 } catch {
   // Ignore missing config
 }
+
+const SEARCH_TOKEN_SECRET =
+  process.env.SEARCH_TOKEN_SECRET?.trim() ||
+  process.env.RAZORPAY_KEY_SECRET?.trim() ||
+  process.env.GEMINI_API_KEY?.trim() ||
+  FIREBASE_WEB_API_KEY ||
+  'leadfind-internal-token-secret';
 
 const ADMIN_EMAIL = 'vinebdigital01@gmail.com';
 
@@ -1314,23 +1335,36 @@ interface PaymentUtrRequest {
 
 function readJsonStore<T>(filePath: string): Record<string, T> {
   try {
-    if (!fs.existsSync(filePath)) return {};
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as Record<string, T>;
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        memoryJsonStores.set(filePath, parsed as Record<string, unknown>);
+        return parsed as Record<string, T>;
+      }
+    }
   } catch {
-    return {};
+    // Fall back to in-memory store
   }
+  const mem = memoryJsonStores.get(filePath);
+  if (mem && typeof mem === 'object') {
+    return { ...(mem as Record<string, T>) };
+  }
+  return {};
 }
 
 function writeJsonStore<T>(filePath: string, store: Record<string, T>): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  memoryJsonStores.set(filePath, { ...(store as Record<string, unknown>) });
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const tmpFile = `${filePath}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmpFile, filePath);
+  } catch {
+    // Keep operating cleanly via in-memory store if filesystem is read-only
   }
-  const tmpFile = `${filePath}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmpFile, filePath);
 }
 
 function readSubscriptions(): Record<string, ServerSubscriptionRecord> {
@@ -1650,6 +1684,18 @@ function getClientIp(req: Request): string {
   return (raw || 'unknown').trim();
 }
 
+function createSignedSearchToken(): string {
+  const exp = Date.now() + 2 * 60 * 1000;
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const payload = `${exp}.${nonce}`;
+  const sig = crypto
+    .createHmac('sha256', SEARCH_TOKEN_SECRET)
+    .update(payload)
+    .digest('hex')
+    .slice(0, 24);
+  return `${payload}.${sig}`;
+}
+
 function consumeSearchRateLimit(
   rateKey: string,
   isPaid: boolean,
@@ -1664,10 +1710,6 @@ function consumeSearchRateLimit(
   searchToken?: string;
 } {
   const now = Date.now();
-  for (const [tok, exp] of pendingSearchTokens.entries()) {
-    if (exp <= now) pendingSearchTokens.delete(tok);
-  }
-
   const store = readSearchRateLimits();
   const { record } = syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now);
   const nextResetIso = new Date(record.nextResetAtMs).toISOString();
@@ -1699,15 +1741,13 @@ function consumeSearchRateLimit(
       // Ignore write error
     }
 
-    const searchToken = crypto.randomBytes(16).toString('hex');
-    pendingSearchTokens.set(searchToken, now + 2 * 60 * 1000);
     return {
       allowed: true,
       retryAfterSeconds: 0,
       freeSearchesUsed: record.dailyCount,
       freeSearchesRemaining: Math.max(0, FREE_DAILY_SEARCH_LIMIT - record.dailyCount),
       nextResetAt: nextResetIso,
-      searchToken,
+      searchToken: createSignedSearchToken(),
     };
   }
 
@@ -1749,24 +1789,45 @@ function consumeSearchRateLimit(
     // Ignore write error
   }
 
-  const searchToken = crypto.randomBytes(16).toString('hex');
-  pendingSearchTokens.set(searchToken, now + 2 * 60 * 1000);
   return {
     allowed: true,
     retryAfterSeconds: 0,
     freeSearchesUsed: 0,
     freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
     nextResetAt: nextResetIso,
-    searchToken,
+    searchToken: createSignedSearchToken(),
   };
 }
 
 function consumeValidSearchToken(token?: string): boolean {
   if (!token || typeof token !== 'string') return false;
-  const exp = pendingSearchTokens.get(token);
-  if (!exp) return false;
-  pendingSearchTokens.delete(token);
-  return exp > Date.now();
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const [expStr, nonce, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= Date.now() || !nonce || !sig) {
+    return false;
+  }
+  const expectedSig = crypto
+    .createHmac('sha256', SEARCH_TOKEN_SECRET)
+    .update(`${expStr}.${nonce}`)
+    .digest('hex')
+    .slice(0, 24);
+  if (
+    sig.length !== expectedSig.length ||
+    !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))
+  ) {
+    return false;
+  }
+  if (consumedSearchNonces.has(nonce)) {
+    return false;
+  }
+  consumedSearchNonces.add(nonce);
+  if (consumedSearchNonces.size > 500) {
+    const first = consumedSearchNonces.values().next().value;
+    if (first) consumedSearchNonces.delete(first);
+  }
+  return true;
 }
 
 function hasActiveFreeEnrichmentAccess(
@@ -1795,8 +1856,20 @@ function hasActiveFreeEnrichmentAccess(
   );
 }
 
-async function createServer() {
+export function createApiApp(): express.Express {
   const app = express();
+  app.set('trust proxy', 1);
+  app.use((req, _res, next) => {
+    const anyReq = req as unknown as {
+      _body?: boolean;
+      readableEnded?: boolean;
+      body?: unknown;
+    };
+    if (anyReq.readableEnded && anyReq.body !== undefined) {
+      anyReq._body = true;
+    }
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -2788,6 +2861,7 @@ async function createServer() {
   // Places API (New) Proxy Endpoints (powered by GOOGLE_PLACES_API_KEY)
   const PLACES_API_KEY =
     process.env.GOOGLE_PLACES_API_KEY ||
+    process.env.GOOGLE_MAPS_API_KEY ||
     process.env.VITE_GOOGLE_MAPS_API_KEY ||
     '';
 
@@ -3749,6 +3823,11 @@ async function createServer() {
     res.status(400).json({ ok: false, error: 'Unsupported WhatsApp provider selected.' });
   });
 
+  return app;
+}
+
+async function createServer() {
+  const app = createApiApp();
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
@@ -3777,4 +3856,6 @@ async function createServer() {
   });
 }
 
-void createServer();
+if (!IS_SERVERLESS) {
+  void createServer();
+}
