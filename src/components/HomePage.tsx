@@ -40,6 +40,7 @@ interface HomePageProps {
   authError: string | null;
   onStartFree: () => void;
   onOpenWorkspace: () => void;
+  onOpenRedditScraper?: () => void;
   onLaunchSearch?: (query: string, location: string) => void;
 }
 
@@ -294,6 +295,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   authError,
   onStartFree,
   onOpenWorkspace,
+  onOpenRedditScraper,
   onLaunchSearch,
 }) => {
   const [heroNiche, setHeroNiche] = useState('dental clinic');
@@ -567,6 +569,18 @@ export const HomePage: React.FC<HomePageProps> = ({
                   >
                     HVAC · Dallas
                   </button>
+                  {onOpenRedditScraper && (
+                    <>
+                      <span aria-hidden="true">/</span>
+                      <button
+                        type="button"
+                        onClick={onOpenRedditScraper}
+                        className="text-orange-300 hover:text-orange-200 font-semibold underline underline-offset-4 cursor-pointer"
+                      >
+                        Reddit &amp; Social Buyer Leads
+                      </button>
+                    </>
+                  )}
                   {isSignedIn && userEmail && (
                     <>
                       <span aria-hidden="true">·</span>

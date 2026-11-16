@@ -228,3 +228,34 @@ export interface UserAccountState {
   planExpiresAt: string | null;
   lastPaymentRef: string | null;
 }
+
+export type SocialPlatformId =
+  | 'reddit'
+  | 'hackernews'
+  | 'mastodon'
+  | 'devto'
+  | 'lemmy'
+  | 'web_social';
+
+export interface RedditLeadPost {
+  id: string;
+  platform?: SocialPlatformId;
+  platformLabel?: string;
+  title: string;
+  selftext: string;
+  author: string;
+  subreddit: string;
+  permalink: string;
+  createdAt: string;
+  score: number;
+  numComments: number;
+  source: string;
+  isHiringPost: boolean;
+  isForHirePost: boolean;
+  intentScore: number;
+  intentTier: 'hot' | 'warm' | 'low';
+  emails: string[];
+  websites: string[];
+  budgetSnippet: string | null;
+  matchedServices: string[];
+}

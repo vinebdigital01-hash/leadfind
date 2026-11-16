@@ -465,6 +465,733 @@ async function searchDuckDuckGoHtml(searchQuery: string): Promise<{
   };
 }
 
+type SocialPlatformKey =
+  | 'reddit'
+  | 'hackernews'
+  | 'mastodon'
+  | 'devto'
+  | 'lemmy'
+  | 'web_social';
+
+interface RawRedditCandidate {
+  id: string;
+  platform?: SocialPlatformKey;
+  platformLabel?: string;
+  title: string;
+  selftext: string;
+  author: string;
+  subreddit: string;
+  permalink: string;
+  createdAt: string;
+  score: number;
+  numComments: number;
+  source: string;
+}
+
+interface AnalyzedRedditPost extends RawRedditCandidate {
+  platform: SocialPlatformKey;
+  platformLabel: string;
+  isHiringPost: boolean;
+  isForHirePost: boolean;
+  isInformationalOrNews?: boolean;
+  intentScore: number;
+  intentTier: 'hot' | 'warm' | 'low';
+  emails: string[];
+  websites: string[];
+  budgetSnippet: string | null;
+  matchedServices: string[];
+}
+
+const DEFAULT_REDDIT_SUBREDDITS = [
+  'forhire',
+  'smallbusiness',
+  'entrepreneur',
+  'freelance_forhire',
+  'DesignJobs',
+  'SEO',
+  'marketing',
+  'IndiaStartups',
+];
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/gi, "'")
+    .replace(/&#x2f;/gi, '/')
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const n = Number.parseInt(hex, 16);
+      return Number.isFinite(n) && n >= 32 && n <= 126 ? String.fromCharCode(n) : ' ';
+    })
+    .replace(/&#(\d+);/g, (_m, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) && n >= 32 && n <= 126 ? String.fromCharCode(n) : ' ';
+    });
+}
+
+function stripHtmlTagsClean(html: string): string {
+  return decodeXmlEntities(html)
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|h\d)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function extractRedditExternalUrls(text: string): string[] {
+  const urlRegex = /https?:\/\/[^\s"'<>\\)]+/gi;
+  const matches = text.match(urlRegex) ?? [];
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const ignoredHosts = [
+    'reddit.com',
+    'www.reddit.com',
+    'old.reddit.com',
+    'redd.it',
+    'i.redd.it',
+    'v.redd.it',
+    'preview.redd.it',
+    'imgur.com',
+    'i.imgur.com',
+    'giphy.com',
+    'tenor.com',
+  ];
+
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[),.;]+$/, '');
+    const parsed = validatePublicHttpUrl(cleaned);
+    if (!parsed) continue;
+    const host = parsed.hostname.toLowerCase();
+    if (ignoredHosts.some((ig) => host === ig || host.endsWith(`.${ig}`))) {
+      continue;
+    }
+    const normalized = parsed.toString();
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      urls.push(normalized);
+    }
+    if (urls.length >= 4) break;
+  }
+  return urls;
+}
+
+function analyzeRedditPost(candidate: RawRedditCandidate): AnalyzedRedditPost {
+  const title = candidate.title.trim();
+  const combined = `${title}\n${candidate.selftext}`;
+  const lower = combined.toLowerCase();
+
+  const titleExplicitlyForHire =
+    /^\s*[\[(]?\s*(?:for\s*hire|offering|offer|seeking\s+work)\s*[\])]?/i.test(title) ||
+    /\[\s*(?:for\s*hire|offering|offer)\s*\]/i.test(title) ||
+    /^\s*seeking\s+work\b/i.test(lower);
+
+  const isJobRoundupTitle =
+    /^(?:top\s+\d+|best\s+\d+|\d+\s+(?:best|top|highest\s+paying))\b.*\bjobs\b|\bhiring\s+trends\b/i.test(
+      title
+    );
+
+  const titleExplicitlyHiring =
+    !titleExplicitlyForHire &&
+    !isJobRoundupTitle &&
+    (/\[\s*(?:hiring|task|job|gig)\s*\]/i.test(title) ||
+      /^\s*seeking\s+freelancer\b/i.test(title));
+
+  const isForHirePost =
+    titleExplicitlyForHire ||
+    (!titleExplicitlyHiring &&
+      /\b(i am available for hire|available for freelance|looking for work|looking for (?:a |an )?(?:job|role|position|internship|clients|projects)|hire me|my portfolio|dm me for rates|offering my services|accepting new clients|open to work|open for commissions|critique my portfolio|rate my portfolio|we are a digital (?:marketing|web|seo) agency)\b/i.test(
+        lower
+      ));
+
+  const isCorporateJobBoard =
+    !/\b(freelance|freelancer|contractor|agency|consultant|project[- ]based|website\s+redesign|shopify|wordpress|webflow|seo|google\s+ads|meta\s+ads|seeking\s+freelancer)\b/i.test(
+      lower
+    ) &&
+    (/^.+\bis\s+hiring\s+(?:a|an)\s+/i.test(title) ||
+      /^openings\s+at\b/i.test(title) ||
+      /\b(?:developer\s+advocate|partner\s+engineer|developer\s+success\s+engineer|software\s+development\s+apprentice|wo\/hbo-stage|senior\s+(?:php|java|backend|systems|staff)\s+(?:engineer|developer))\b/i.test(
+        lower
+      ));
+
+  const isInformationalOrNews =
+    isJobRoundupTitle ||
+    isCorporateJobBoard ||
+    (!titleExplicitlyHiring &&
+      (/^(?:top\s+\d+|best\s+\d+|\d+\s+(?:best|ways|tips|tools|reasons|steps|things|mistakes)|how\s+to\b|how\s+i\b|how\s+we\b|why\s+(?:you|we|most|your)\b|a\s+guide\s+to\b|ultimate\s+guide\b|complete\s+guide\b|tutorial\b|show\s+hn\b|launch\s+hn\b|ask\s+hn:\s*(?:how\s+do|what\s+do|why\s+do)|i\s+built\b|we\s+built\b|i\s+made\b|i\s+launched\b|i\s+created\b|case\s+study\b|weekly\s+roundup\b|newsletter\b|podcast\b|review:\s*|question\s+about\b)/i.test(
+        title
+      ) ||
+        /\b(interview questions|career advice|salary guide|job market|hiring trends|sre jobs|layoffs|algorithm update|google core update|critique my|roast my|rate my website|how much (?:do|should) (?:i|you) charge|how to get clients|how do i get clients|cold email script|freelance advice|check out our (?:app|tool|saas)|try my tool|give feedback on my|is rehosting)\b/i.test(
+          lower
+        )));
+
+  const hasBusinessNeedSignal =
+    titleExplicitlyHiring ||
+    /\b(?:looking to hire|need to hire|want to hire|trying to hire|planning to hire|seeking\s+freelancer\b|seeking\s+(?:a|an)\s+(?:freelance|freelancer|agency|firm|company|consultant|expert|specialist|contractor|developer|dev|designer|marketer|seo|copywriter|web\s+designer|web\s+developer|partner)|looking for\s+(?:a|an|some)\s+(?:freelance|freelancer|agency|firm|company|consultant|expert|specialist|contractor|developer|dev|designer|marketer|seo|copywriter|web\s+designer|web\s+developer|shopify|wordpress|webflow|ppc|ads|video\s+editor|partner|quotes|recommendations)|(?:looking for|need)\s+someone\s+to\s+(?:build|create|design|redesign|develop|fix|set\s*up|manage|run|optimize|audit|market|promote|scale)|anyone recommend\s+(?:a|an)\s+(?:web|seo|marketing|ads|shopify|agency|freelancer|designer|developer)|can anyone recommend\s+(?:a|an)\s+(?:web|seo|marketing|ads|shopify|agency|freelancer|designer|developer)|recommendations for\s+(?:a|an)\s+(?:web|seo|marketing|ads|shopify|agency|developer|designer)|(?:i|we) need\s+(?:a|an)\s+(?:new\s+)?(?:website|web\s+designer|web\s+developer|landing page|redesign|revamp|shopify\s+store|e-?commerce\s+store|wordpress\s+site|seo\s+(?:agency|expert|consultant|person|help|audit)|google\s+ads\s+(?:agency|expert|manager)|meta\s+ads\s+(?:agency|expert|manager)|marketing\s+agency|branding\s+agency|freelancer|contractor|agency)|(?:i|we) need help\s+(?:setting up|fixing|improving|ranking|growing|redesigning|managing|building|launching)\s+(?:my|our)\s+(?:business|company|agency|website|site|seo|gmb|google business|google maps|ads|google ads|meta ads|shopify|store|funnel|marketing|leads)|redesign\s+(?:my|our)\s+website|rebuild\s+(?:my|our)\s+website|build\s+(?:my|our|us)\s+(?:a\s+)?(?:website|site|store|landing page)|fix\s+(?:my|our)\s+(?:website|site|seo|gmb|google ads|meta ads|shopify)|manage\s+(?:my|our)\s+(?:google ads|meta ads|facebook ads|seo|marketing|social media)|request for proposal|\brfp\b)\b/i.test(
+      lower
+    );
+
+  const isHiringPost =
+    !isForHirePost &&
+    !isInformationalOrNews &&
+    hasBusinessNeedSignal;
+
+  const matchedServices: string[] = [];
+  if (/\b(website|web design|web dev|landing page|redesign|wordpress|webflow|framer|wix|squarespace|react|next\.?js|site)\b/i.test(lower)) {
+    matchedServices.push('Website & Redesign');
+  }
+  if (/\b(seo|gmb|google business|google maps|local search|ranking|backlinks|search engine)\b/i.test(lower)) {
+    matchedServices.push('SEO & Google Maps');
+  }
+  if (/\b(google ads|meta ads|facebook ads|instagram ads|ppc|paid ads|adwords|roas|media buyer)\b/i.test(lower)) {
+    matchedServices.push('Paid Ads');
+  }
+  if (/\b(shopify|ecommerce|e-commerce|woocommerce|storefront|checkout|conversion)\b/i.test(lower)) {
+    matchedServices.push('Shopify & E-com');
+  }
+  if (/\b(marketing|lead gen|leads|social media|content|branding|agency|copywriting)\b/i.test(lower)) {
+    matchedServices.push('Marketing & Leads');
+  }
+
+  const budgetMatch = combined.match(
+    /(?:(?:\$|usd\s*|₹|rs\.?\s*|inr\s*|€|£)\s?\d[\d,]*(?:\.\d+)?(?:\s?[kKmM])?(?:\s*[-–to]+\s*(?:\$|₹|usd|inr)?\s?\d[\d,]*(?:\.\d+)?[kKmM]?)?(?:\s*(?:\/|\bper\b)\s*(?:mo|month|hr|hour|project|week))?|\bbudget(?:\s*(?:is|of|around))?\s*[:-]?\s*(?:\$|₹|usd|inr)?\s?\d[\d,]*[kKmM]?)/i
+  );
+  const budgetSnippet = budgetMatch?.[0]?.replace(/\s+/g, ' ').trim().slice(0, 48) ?? null;
+
+  const extracted = extractSocialsAndEmail(combined);
+  const websites = extractRedditExternalUrls(combined);
+
+  let intentScore = isHiringPost ? 56 : 12;
+  if (titleExplicitlyHiring) intentScore += 16;
+  if (isHiringPost && matchedServices.length > 0) {
+    intentScore += Math.min(18, 10 + matchedServices.length * 4);
+  }
+  if (isHiringPost && budgetSnippet) intentScore += 14;
+  if (isHiringPost && (extracted.emails.length > 0 || websites.length > 0)) intentScore += 10;
+  if (isForHirePost || isInformationalOrNews) intentScore = Math.min(intentScore, 15);
+
+  intentScore = Math.max(5, Math.min(100, intentScore));
+  const intentTier: 'hot' | 'warm' | 'low' =
+    intentScore >= 70 ? 'hot' : intentScore >= 45 ? 'warm' : 'low';
+
+  return {
+    ...candidate,
+    platform: candidate.platform ?? 'reddit',
+    platformLabel: candidate.platformLabel ?? 'Reddit',
+    isHiringPost,
+    isForHirePost,
+    isInformationalOrNews,
+    intentScore,
+    intentTier,
+    emails: extracted.emails,
+    websites,
+    budgetSnippet,
+    matchedServices: matchedServices.slice(0, 4),
+  };
+}
+
+const redditRssCache = new Map<string, { fetchedAt: number; posts: RawRedditCandidate[] }>();
+const pullPushCache = new Map<string, { fetchedAt: number; posts: RawRedditCandidate[] }>();
+const REDDIT_RSS_CACHE_MS = 3 * 60 * 1000;
+const PULLPUSH_CACHE_MS = 2 * 60 * 1000;
+
+async function fetchCombinedSubredditRssPosts(subreddits: string[]): Promise<RawRedditCandidate[]> {
+  const joined = subreddits.slice(0, 8).join('+');
+  if (!joined) return [];
+  const cacheKey = joined.toLowerCase();
+  const cached = redditRssCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < REDDIT_RSS_CACHE_MS) {
+    return cached.posts;
+  }
+
+  const rssUrl = `https://www.reddit.com/r/${joined}/new.rss?limit=35`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const res = await fetch(rssUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
+        Accept: 'application/atom+xml,application/xml,text/xml',
+      },
+    });
+    if (!res.ok) return [];
+    const xml = (await res.text()).slice(0, 600000);
+    if (!xml.includes('<entry>')) return [];
+
+    const entries = xml.split('<entry>').slice(1);
+    const parsed: RawRedditCandidate[] = [];
+
+    for (const rawEntry of entries) {
+      const entry = rawEntry.split('</entry>')[0] ?? rawEntry;
+      const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const idMatch = entry.match(/<id[^>]*>([\s\S]*?)<\/id>/i);
+      const linkMatch = entry.match(/<link[^>]+href=["']([^"']+)["']/i);
+      const authorMatch = entry.match(/<author>\s*<name>([^<]+)<\/name>/i);
+      const updatedMatch = entry.match(/<(?:updated|published)>([^<]+)<\/(?:updated|published)>/i);
+      const contentMatch = entry.match(/<content[^>]*>([\s\S]*?)<\/content>/i);
+      const categoryMatch = entry.match(/<category[^>]+term=["']([^"']+)["']/i);
+
+      const rawTitle = decodeXmlEntities((titleMatch?.[1] ?? '').trim());
+      if (!rawTitle) continue;
+
+      const rawLink = (linkMatch?.[1] ?? '').trim();
+      const permalink = rawLink.startsWith('http')
+        ? rawLink
+        : `https://www.reddit.com/r/${subreddits[0]}/`;
+      const linkSubMatch = permalink.match(/reddit\.com\/r\/([a-zA-Z0-9_]+)/i);
+      const subName = (categoryMatch?.[1] || linkSubMatch?.[1] || subreddits[0]).trim();
+
+      const rawAuthor = decodeXmlEntities((authorMatch?.[1] ?? '').trim())
+        .replace(/^\/?u\//i, '')
+        .trim();
+
+      const bodyHtml = contentMatch?.[1] ?? '';
+      const cleanBody = stripHtmlTagsClean(bodyHtml)
+        .replace(/\s*submitted by\s+\/u\/\S+\s*(?:\[link\]\s*\[comments\])?\s*$/i, '')
+        .trim()
+        .slice(0, 2400);
+
+      const idRaw = (idMatch?.[1] ?? permalink).trim();
+      const id =
+        idRaw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(-32) ||
+        `rss_${subName}_${parsed.length}`;
+
+      parsed.push({
+        id,
+        title: rawTitle,
+        selftext: cleanBody,
+        author: rawAuthor || 'reddit_user',
+        subreddit: subName,
+        permalink,
+        createdAt: updatedMatch?.[1]?.trim() || new Date().toISOString(),
+        score: 1,
+        numComments: 0,
+        source: 'Reddit RSS',
+      });
+    }
+
+    if (parsed.length > 0) {
+      redditRssCache.set(cacheKey, { fetchedAt: Date.now(), posts: parsed });
+    }
+    return parsed;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchPullPushPosts(
+  query: string,
+  subreddit?: string
+): Promise<RawRedditCandidate[]> {
+  const cacheKey = `${(subreddit || '').toLowerCase()}|${query.trim().toLowerCase()}`;
+  const cached = pullPushCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < PULLPUSH_CACHE_MS) {
+    return cached.posts;
+  }
+
+  const params = new URLSearchParams({
+    size: '25',
+    sort: 'desc',
+    sort_type: 'created_utc',
+  });
+  if (query.trim()) {
+    params.set('q', query.trim());
+  }
+  if (subreddit) {
+    params.set('subreddit', subreddit);
+  }
+  const url = `https://api.pullpush.io/reddit/search/submission/?${params.toString()}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return [];
+    const payload = (await res.json()) as {
+      data?: {
+        id?: string;
+        title?: string;
+        selftext?: string;
+        author?: string;
+        subreddit?: string;
+        permalink?: string;
+        url?: string;
+        created_utc?: number;
+        score?: number;
+        num_comments?: number;
+      }[];
+    };
+    const rows = Array.isArray(payload?.data) ? payload.data : [];
+    const results: RawRedditCandidate[] = [];
+    for (const row of rows) {
+      const title = (row.title || '').trim();
+      if (!title) continue;
+      const bodyRaw = (row.selftext || '').trim();
+      if (bodyRaw === '[deleted]' || bodyRaw === '[removed]') continue;
+
+      const sub = (row.subreddit || subreddit || 'reddit').trim();
+      const permalink = row.permalink
+        ? row.permalink.startsWith('http')
+          ? row.permalink
+          : `https://www.reddit.com${row.permalink}`
+        : `https://www.reddit.com/r/${sub}/`;
+      const extraUrl =
+        row.url &&
+        !row.url.includes('reddit.com') &&
+        !row.url.includes('redd.it')
+          ? `\n${row.url}`
+          : '';
+      const createdAt =
+        typeof row.created_utc === 'number' && Number.isFinite(row.created_utc)
+          ? new Date(row.created_utc * 1000).toISOString()
+          : new Date().toISOString();
+
+      results.push({
+        id: row.id ? `pp_${row.id}` : `pp_${results.length}`,
+        title,
+        selftext: `${bodyRaw}${extraUrl}`.trim().slice(0, 2400),
+        author: (row.author || 'reddit_user').replace(/^u\//i, '').trim(),
+        subreddit: sub,
+        permalink,
+        createdAt,
+        score: typeof row.score === 'number' ? row.score : 1,
+        numComments: typeof row.num_comments === 'number' ? row.num_comments : 0,
+        source: 'PullPush',
+      });
+    }
+    if (results.length > 0) {
+      pullPushCache.set(cacheKey, { fetchedAt: Date.now(), posts: results });
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchHackerNewsPosts(query: string): Promise<RawRedditCandidate[]> {
+  const trimmed = query.trim();
+  const storyQuery = trimmed
+    ? `${trimmed} ("looking to hire" OR "looking for a" OR "need someone" OR "freelancer" OR "agency")`
+    : '"looking to hire" OR "need a website" OR "looking for a freelancer" OR "looking for an agency"';
+  const commentQuery = trimmed ? `"SEEKING FREELANCER" ${trimmed}` : '"SEEKING FREELANCER"';
+
+  const storyUrl = `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(
+    storyQuery
+  )}&tags=(ask_hn,story)&hitsPerPage=16`;
+  const commentUrl = `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(
+    commentQuery
+  )}&tags=comment&hitsPerPage=18`;
+
+  const fetchJson = async (targetUrl: string) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(targetUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
+          Accept: 'application/json',
+        },
+      });
+      if (!res.ok) return [];
+      const payload = (await res.json()) as {
+        hits?: {
+          objectID?: string;
+          title?: string;
+          story_text?: string;
+          comment_text?: string;
+          author?: string;
+          url?: string;
+          created_at?: string;
+          points?: number;
+          num_comments?: number;
+        }[];
+      };
+      return Array.isArray(payload?.hits) ? payload.hits : [];
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const [storyHits, commentHits] = await Promise.all([
+    fetchJson(storyUrl),
+    fetchJson(commentUrl),
+  ]);
+
+  const out: RawRedditCandidate[] = [];
+  for (const hit of storyHits) {
+    const title = (hit.title || '').trim();
+    if (!title) continue;
+    const rawBody = hit.story_text || hit.comment_text || '';
+    const cleanBody = stripHtmlTagsClean(rawBody).slice(0, 2200);
+    const hnLink = hit.objectID
+      ? `https://news.ycombinator.com/item?id=${hit.objectID}`
+      : 'https://news.ycombinator.com/';
+    const extUrl = hit.url && !hit.url.includes('ycombinator.com') ? `\n${hit.url}` : '';
+    out.push({
+      id: `hn_s_${hit.objectID || out.length}`,
+      platform: 'hackernews',
+      platformLabel: 'Hacker News',
+      title,
+      selftext: `${cleanBody}${extUrl}`.trim(),
+      author: hit.author || 'hn_user',
+      subreddit: 'HackerNews',
+      permalink: hnLink,
+      createdAt: hit.created_at || new Date().toISOString(),
+      score: typeof hit.points === 'number' ? hit.points : 1,
+      numComments: typeof hit.num_comments === 'number' ? hit.num_comments : 0,
+      source: 'HN Algolia API',
+    });
+  }
+
+  for (const hit of commentHits) {
+    const cleanBody = stripHtmlTagsClean(hit.comment_text || '').slice(0, 2200);
+    if (!cleanBody) continue;
+    // Only keep actual "SEEKING FREELANCER" client listings that start with SEEKING FREELANCER
+    if (!/^\s*seeking\s+freelancer\b/i.test(cleanBody)) continue;
+
+    const firstLine = cleanBody.split('\n')[0]?.trim() || cleanBody.slice(0, 115);
+    const title = firstLine.length > 115 ? `${firstLine.slice(0, 112)}...` : firstLine;
+    const hnLink = hit.objectID
+      ? `https://news.ycombinator.com/item?id=${hit.objectID}`
+      : 'https://news.ycombinator.com/';
+    out.push({
+      id: `hn_c_${hit.objectID || out.length}`,
+      platform: 'hackernews',
+      platformLabel: 'Hacker News',
+      title,
+      selftext: cleanBody,
+      author: hit.author || 'hn_founder',
+      subreddit: 'Seeking Freelancer',
+      permalink: hnLink,
+      createdAt: hit.created_at || new Date().toISOString(),
+      score: 1,
+      numComments: 0,
+      source: 'HN Seeking Freelancer',
+    });
+  }
+
+  return out;
+}
+
+async function fetchMastodonTagPosts(query: string): Promise<RawRedditCandidate[]> {
+  const lower = query.toLowerCase();
+  const tag = lower.includes('freelance') ? 'freelance' : 'hiring';
+  const url = `https://mastodon.social/api/v1/timelines/tag/${encodeURIComponent(tag)}?limit=24`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return [];
+    const rows = (await res.json()) as {
+      id?: string;
+      created_at?: string;
+      content?: string;
+      url?: string;
+      language?: string;
+      favourites_count?: number;
+      replies_count?: number;
+      account?: { username?: string; acct?: string; display_name?: string };
+    }[];
+    if (!Array.isArray(rows)) return [];
+    const out: RawRedditCandidate[] = [];
+    for (const row of rows) {
+      if (row.language && row.language !== 'en') continue;
+      const body = stripHtmlTagsClean(row.content || '');
+      if (!body || body.length < 24) continue;
+      const firstLine = body.split('\n')[0]?.trim() || body.slice(0, 110);
+      const title = firstLine.length > 110 ? `${firstLine.slice(0, 107)}...` : firstLine;
+      out.push({
+        id: `masto_${row.id || out.length}`,
+        platform: 'mastodon',
+        platformLabel: 'Mastodon',
+        title,
+        selftext: body.slice(0, 2000),
+        author: row.account?.acct || row.account?.username || 'mastodon_user',
+        subreddit: `#${tag}`,
+        permalink: row.url || `https://mastodon.social/tags/${tag}`,
+        createdAt: row.created_at || new Date().toISOString(),
+        score: typeof row.favourites_count === 'number' ? row.favourites_count : 1,
+        numComments: typeof row.replies_count === 'number' ? row.replies_count : 0,
+        source: 'Mastodon Public Feed',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchDevToPosts(_query: string): Promise<RawRedditCandidate[]> {
+  const tag = 'hiring';
+  const url = `https://dev.to/api/articles?tag=${encodeURIComponent(tag)}&per_page=15`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return [];
+    const rows = (await res.json()) as {
+      id?: number;
+      title?: string;
+      description?: string;
+      url?: string;
+      published_at?: string;
+      positive_reactions_count?: number;
+      comments_count?: number;
+      user?: { username?: string };
+    }[];
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .filter((r) => Boolean(r.title && r.url))
+      .map((r, idx) => ({
+        id: `devto_${r.id ?? idx}`,
+        platform: 'devto' as const,
+        platformLabel: 'Dev.to',
+        title: (r.title || '').trim(),
+        selftext: (r.description || '').trim(),
+        author: r.user?.username || 'dev_member',
+        subreddit: `#${tag}`,
+        permalink: r.url || 'https://dev.to/',
+        createdAt: r.published_at || new Date().toISOString(),
+        score: typeof r.positive_reactions_count === 'number' ? r.positive_reactions_count : 1,
+        numComments: typeof r.comments_count === 'number' ? r.comments_count : 0,
+        source: 'Dev.to Public API',
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchLemmyPosts(query: string): Promise<RawRedditCandidate[]> {
+  const effectiveQuery = query.trim() ? `${query.trim()} hiring` : 'looking to hire website';
+  const url = `https://lemmy.world/api/v3/search?q=${encodeURIComponent(
+    effectiveQuery
+  )}&type_=Posts&sort=New&limit=16`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return [];
+    const payload = (await res.json()) as {
+      posts?: {
+        post?: {
+          id?: number;
+          name?: string;
+          body?: string;
+          ap_id?: string;
+          url?: string;
+          published?: string;
+        };
+        creator?: { name?: string };
+        community?: { name?: string };
+        counts?: { score?: number; comments?: number };
+      }[];
+    };
+    const rows = Array.isArray(payload?.posts) ? payload.posts : [];
+    const out: RawRedditCandidate[] = [];
+    for (const item of rows) {
+      const title = (item.post?.name || '').trim();
+      if (!title) continue;
+      const bodyRaw = (item.post?.body || '').trim();
+      const extraUrl = item.post?.url ? `\n${item.post.url}` : '';
+      out.push({
+        id: `lemmy_${item.post?.id ?? out.length}`,
+        platform: 'lemmy',
+        platformLabel: 'Lemmy',
+        title,
+        selftext: `${bodyRaw}${extraUrl}`.trim().slice(0, 2000),
+        author: item.creator?.name || 'lemmy_user',
+        subreddit: item.community?.name || 'lemmy.world',
+        permalink: item.post?.ap_id || 'https://lemmy.world/',
+        createdAt: item.post?.published || new Date().toISOString(),
+        score: typeof item.counts?.score === 'number' ? item.counts.score : 1,
+        numComments: typeof item.counts?.comments === 'number' ? item.counts.comments : 0,
+        source: 'Lemmy Public API',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchWebSocialPosts(query: string): Promise<RawRedditCandidate[]> {
+  const effectiveQuery = query.trim() || 'website OR seo OR agency';
+  const searchQ = `(site:x.com OR site:twitter.com OR site:linkedin.com/posts OR site:indiehackers.com) ${effectiveQuery} ("looking to hire" OR "looking for a" OR "need a website" OR "need an agency")`;
+  const ddg = await searchDuckDuckGoHtml(searchQ);
+  const out: RawRedditCandidate[] = [];
+  for (const r of ddg.results) {
+    const lowerUrl = r.url.toLowerCase();
+    let label = 'Web Social';
+    if (lowerUrl.includes('x.com/') || lowerUrl.includes('twitter.com/')) {
+      label = 'X / Twitter (Web)';
+    } else if (lowerUrl.includes('linkedin.com/')) {
+      label = 'LinkedIn (Web)';
+    } else if (lowerUrl.includes('indiehackers.com/')) {
+      label = 'IndieHackers';
+    } else {
+      continue;
+    }
+    out.push({
+      id: `websoc_${crypto.createHash('md5').update(r.url).digest('hex').slice(0, 12)}`,
+      platform: 'web_social',
+      platformLabel: label,
+      title: r.title.trim(),
+      selftext: r.snippet,
+      author: 'public_post',
+      subreddit: label,
+      permalink: r.url,
+      createdAt: new Date().toISOString(),
+      score: 1,
+      numComments: 0,
+      source: 'Public Web Index',
+    });
+  }
+  return out;
+}
+
 function extractJsonObjectFromText<T>(text: string): T | null {
   const cleaned = text
     .replace(/^```(?:json)?\s*/i, '')
@@ -2333,6 +3060,297 @@ async function createServer() {
       leads,
     });
   });
+
+  // Zero-API-Key Multi-Platform Social & Community Buyer-Intent Scraper
+  const handleSocialScrape = async (req: Request, res: Response) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    const {
+      uid,
+      searchToken,
+      query,
+      subreddits,
+      platforms,
+      buyerIntentOnly = true,
+      tzOffsetMinutes,
+    } = req.body as {
+      uid?: string;
+      searchToken?: string;
+      query?: string;
+      subreddits?: string[];
+      platforms?: SocialPlatformKey[];
+      buyerIntentOnly?: boolean;
+      tzOffsetMinutes?: number;
+    };
+
+    const resolvedUid = verifiedUser?.uid || (typeof uid === 'string' ? uid.trim() : '');
+    const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
+    let quotaMeta: {
+      freeSearchesUsed?: number;
+      freeSearchesRemaining?: number;
+      nextResetAt?: string;
+    } = {};
+
+    if (!consumeValidSearchToken(searchToken)) {
+      const rateKey = resolvedUid ? `uid:${resolvedUid}` : `ip:${getClientIp(req)}`;
+      const limitCheck = consumeSearchRateLimit(
+        rateKey,
+        isPaidUser,
+        normalizeTzOffsetMinutes(tzOffsetMinutes)
+      );
+      quotaMeta = {
+        freeSearchesUsed: limitCheck.freeSearchesUsed,
+        freeSearchesRemaining: limitCheck.freeSearchesRemaining,
+        nextResetAt: limitCheck.nextResetAt,
+      };
+      if (!limitCheck.allowed) {
+        res.status(429).json({
+          ok: false,
+          dailyLimitReached: Boolean(limitCheck.dailyLimitReached),
+          rateLimited: !limitCheck.dailyLimitReached,
+          retryAfterSeconds: limitCheck.retryAfterSeconds,
+          nextResetAt: limitCheck.nextResetAt,
+          freeSearchesUsed: limitCheck.freeSearchesUsed,
+          freeSearchesRemaining: limitCheck.freeSearchesRemaining,
+          error: limitCheck.dailyLimitReached
+            ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now."
+            : 'Search temporarily paused due to high scan activity. Please try again in a few minutes.',
+        });
+        return;
+      }
+    }
+
+    const allowedPlatformSet = new Set<SocialPlatformKey>([
+      'reddit',
+      'hackernews',
+      'mastodon',
+      'devto',
+      'lemmy',
+      'web_social',
+    ]);
+    const requestedPlatforms: SocialPlatformKey[] = Array.isArray(platforms) && platforms.length > 0
+      ? platforms.filter((p): p is SocialPlatformKey => allowedPlatformSet.has(p))
+      : ['reddit', 'hackernews', 'mastodon', 'devto', 'lemmy', 'web_social'];
+    const activePlatforms = new Set<SocialPlatformKey>(
+      requestedPlatforms.length > 0 ? requestedPlatforms : ['reddit']
+    );
+
+    const sanitizedSubreddits = (Array.isArray(subreddits) ? subreddits : [])
+      .map((s) => String(s || '').trim().replace(/^\/?r\//i, '').replace(/[^a-zA-Z0-9_]/g, ''))
+      .filter((s) => s.length >= 2 && s.length <= 32)
+      .filter((s, idx, arr) => arr.indexOf(s) === idx)
+      .slice(0, 8);
+
+    const activeSubreddits =
+      sanitizedSubreddits.length > 0 ? sanitizedSubreddits : DEFAULT_REDDIT_SUBREDDITS;
+    const trimmedQuery = (query || '').trim();
+    const queryTokens = trimmedQuery
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+
+    const sourcesUsedSet = new Set<string>();
+
+    // Reddit sources
+    const rssTask = activePlatforms.has('reddit')
+      ? (async () => {
+          const list = await fetchCombinedSubredditRssPosts(activeSubreddits);
+          if (list.length > 0) sourcesUsedSet.add('Reddit Live RSS');
+          return list;
+        })()
+      : Promise.resolve<RawRedditCandidate[]>([]);
+
+    const singleSubForPullPush =
+      sanitizedSubreddits.length === 1 ? sanitizedSubreddits[0] : undefined;
+    const pullPushTask = activePlatforms.has('reddit')
+      ? (async () => {
+          const effectiveQuery =
+            trimmedQuery ||
+            (buyerIntentOnly ? 'looking to hire website OR seo OR marketing agency' : '');
+          if (!effectiveQuery && !singleSubForPullPush) return [];
+          const rows = await fetchPullPushPosts(effectiveQuery, singleSubForPullPush);
+          if (rows.length > 0) sourcesUsedSet.add('Reddit PullPush');
+          return rows;
+        })()
+      : Promise.resolve<RawRedditCandidate[]>([]);
+
+    const ddgRedditTask = activePlatforms.has('reddit') && trimmedQuery
+      ? (async () => {
+          const subScope =
+            sanitizedSubreddits.length > 0 && sanitizedSubreddits.length <= 3
+              ? sanitizedSubreddits.map((s) => `site:reddit.com/r/${s}`).join(' OR ')
+              : 'site:reddit.com';
+          const searchQ = `(${subScope}) ${trimmedQuery} ("looking to hire" OR "[Hiring]" OR "need a website" OR "looking for an agency")`;
+          const ddg = await searchDuckDuckGoHtml(searchQ);
+          const list: RawRedditCandidate[] = [];
+          for (const r of ddg.results) {
+            if (!r.url.toLowerCase().includes('reddit.com/r/')) continue;
+            const subMatch = r.url.match(/reddit\.com\/r\/([a-zA-Z0-9_]+)/i);
+            const subName = subMatch?.[1] || 'reddit';
+            if (
+              sanitizedSubreddits.length > 0 &&
+              !sanitizedSubreddits.some((s) => s.toLowerCase() === subName.toLowerCase())
+            ) {
+              continue;
+            }
+            list.push({
+              id: `ddg_${crypto.createHash('md5').update(r.url).digest('hex').slice(0, 12)}`,
+              platform: 'reddit',
+              platformLabel: 'Reddit',
+              title: r.title.replace(/\s*:\s*r\/\w+\s*$/i, '').trim(),
+              selftext: r.snippet,
+              author: 'reddit_thread',
+              subreddit: subName,
+              permalink: r.url,
+              createdAt: new Date().toISOString(),
+              score: 1,
+              numComments: 0,
+              source: 'Reddit Web Index',
+            });
+          }
+          if (list.length > 0) sourcesUsedSet.add('Reddit Web Index');
+          return list;
+        })()
+      : Promise.resolve<RawRedditCandidate[]>([]);
+
+    // Additional Community & Social Platforms
+    const hnTask = activePlatforms.has('hackernews')
+      ? fetchHackerNewsPosts(trimmedQuery).then((rows) => {
+          if (rows.length > 0) sourcesUsedSet.add('Hacker News');
+          return rows;
+        })
+      : Promise.resolve<RawRedditCandidate[]>([]);
+
+    const mastodonTask = activePlatforms.has('mastodon')
+      ? fetchMastodonTagPosts(trimmedQuery).then((rows) => {
+          if (rows.length > 0) sourcesUsedSet.add('Mastodon');
+          return rows;
+        })
+      : Promise.resolve<RawRedditCandidate[]>([]);
+
+    const devtoTask = activePlatforms.has('devto')
+      ? fetchDevToPosts(trimmedQuery).then((rows) => {
+          if (rows.length > 0) sourcesUsedSet.add('Dev.to');
+          return rows;
+        })
+      : Promise.resolve<RawRedditCandidate[]>([]);
+
+    const lemmyTask = activePlatforms.has('lemmy')
+      ? fetchLemmyPosts(trimmedQuery).then((rows) => {
+          if (rows.length > 0) sourcesUsedSet.add('Lemmy');
+          return rows;
+        })
+      : Promise.resolve<RawRedditCandidate[]>([]);
+
+    const webSocialTask = activePlatforms.has('web_social')
+      ? fetchWebSocialPosts(trimmedQuery).then((rows) => {
+          if (rows.length > 0) sourcesUsedSet.add('X / LinkedIn Web Index');
+          return rows;
+        })
+      : Promise.resolve<RawRedditCandidate[]>([]);
+
+    const [
+      rssPosts,
+      pullPushPosts,
+      ddgPosts,
+      hnPosts,
+      mastoPosts,
+      devtoPosts,
+      lemmyPosts,
+      webSocialPosts,
+    ] = await Promise.all([
+      rssTask,
+      pullPushTask,
+      ddgRedditTask,
+      hnTask,
+      mastodonTask,
+      devtoTask,
+      lemmyTask,
+      webSocialTask,
+    ]);
+
+    const seenKeys = new Set<string>();
+    const seenTitleSigs = new Set<string>();
+    const combinedRaw: RawRedditCandidate[] = [];
+
+    const addUniqueCandidate = (item: RawRedditCandidate) => {
+      const linkKey = item.permalink
+        .toLowerCase()
+        .replace(/^https?:\/\/(old\.|www\.)?/, '')
+        .replace(/\/$/, '');
+      const titleKey = item.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '')
+        .slice(0, 72);
+      const dedupeKey =
+        linkKey.includes('/comments/')
+          ? linkKey.split('/comments/')[1]?.split('/')[0] || linkKey
+          : linkKey || titleKey;
+      if (!dedupeKey || seenKeys.has(dedupeKey)) return;
+      if (titleKey.length >= 24 && seenTitleSigs.has(titleKey)) return;
+      seenKeys.add(dedupeKey);
+      if (titleKey.length >= 24) seenTitleSigs.add(titleKey);
+      combinedRaw.push(item);
+    };
+
+    pullPushPosts.forEach(addUniqueCandidate);
+    ddgPosts.forEach(addUniqueCandidate);
+    hnPosts.forEach(addUniqueCandidate);
+    mastoPosts.forEach(addUniqueCandidate);
+    lemmyPosts.forEach(addUniqueCandidate);
+    devtoPosts.forEach(addUniqueCandidate);
+    webSocialPosts.forEach(addUniqueCandidate);
+    rssPosts.forEach(addUniqueCandidate);
+
+    const analyzedAll = combinedRaw.map(analyzeRedditPost);
+
+    const finalPosts = analyzedAll.filter((post) => {
+      if (buyerIntentOnly) {
+        if (!post.isHiringPost || post.isForHirePost || post.isInformationalOrNews) {
+          return false;
+        }
+      }
+      if (queryTokens.length > 0) {
+        const hay = `${post.title} ${post.selftext} ${post.subreddit}`.toLowerCase();
+        const matchesQuery = queryTokens.some((tok) => {
+          if (tok.length <= 4) {
+            const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp(`\\b${escaped}\\b`, 'i').test(hay);
+          }
+          return hay.includes(tok);
+        });
+        if (!matchesQuery) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const activeSubSet = new Set(activeSubreddits.map((s) => s.toLowerCase()));
+    finalPosts.sort((a, b) => {
+      if (b.intentScore !== a.intentScore) {
+        return b.intentScore - a.intentScore;
+      }
+      const aInSub =
+        a.platform === 'reddit' && activeSubSet.has(a.subreddit.toLowerCase()) ? 1 : 0;
+      const bInSub =
+        b.platform === 'reddit' && activeSubSet.has(b.subreddit.toLowerCase()) ? 1 : 0;
+      if (bInSub !== aInSub) {
+        return bInSub - aInSub;
+      }
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+
+    res.json({
+      ok: true,
+      posts: finalPosts.slice(0, 60),
+      sourcesUsed: Array.from(sourcesUsedSet),
+      subredditsScanned: activeSubreddits,
+      ...quotaMeta,
+    });
+  };
+
+  app.post('/api/reddit/scrape', handleSocialScrape);
+  app.post('/api/social/scrape', handleSocialScrape);
 
   // Send real outreach email using user-attached Resend API key or custom webhook
   app.post('/api/outreach/email', async (req: Request, res: Response) => {

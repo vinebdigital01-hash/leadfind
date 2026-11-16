@@ -20,6 +20,7 @@ import {
   LogOut,
   Menu,
   MessageSquareText,
+  Rss,
   Settings2,
   ShieldCheck,
   Sparkles,
@@ -37,6 +38,7 @@ import { LeadTable, SortField } from './components/LeadTable';
 import { SelectedLocation } from './components/LocationAutocomplete';
 import { PitchTemplatesView } from './components/PitchTemplatesView';
 import { PricingModal } from './components/PricingModal';
+import { RedditScraperView } from './components/RedditScraperView';
 import { ResetCountdownTimer } from './components/ResetCountdownTimer';
 import { SearchFilterBar } from './components/SearchFilterBar';
 import { useAuthAndAccount } from './hooks/useAuthAndAccount';
@@ -47,8 +49,10 @@ import {
   LeadInteractionType,
   LeadNotesState,
   LeadStatus,
+  RedditLeadPost,
   SearchFiltersState,
   SearchPreset,
+  SocialPlatformId,
 } from './types/lead';
 import {
   applyAuditFilters,
@@ -79,7 +83,7 @@ const DEFAULT_CENTER: google.maps.LatLngLiteral = {
   lng: -97.7431,
 };
 
-type WorkspaceView = 'discover' | 'shortlist' | 'conversions' | 'playbook';
+type WorkspaceView = 'discover' | 'reddit' | 'shortlist' | 'conversions' | 'playbook';
 
 const PLACE_FIELDS = [
   'id',
@@ -185,6 +189,18 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
   const [hasSearched, setHasSearched] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [noGmbNotice, setNoGmbNotice] = useState<string | null>(null);
+
+  const [redditPosts, setRedditPosts] = useState<RedditLeadPost[]>([]);
+  const [redditSourcesUsed, setRedditSourcesUsed] = useState<string[]>([]);
+  const [isScanningReddit, setIsScanningReddit] = useState(false);
+  const [hasScannedReddit, setHasScannedReddit] = useState(false);
+  const [redditError, setRedditError] = useState<string | null>(null);
+  const pendingRedditScrapeRef = useRef<{
+    query: string;
+    subreddits: string[];
+    platforms: SocialPlatformId[];
+    buyerIntentOnly: boolean;
+  } | null>(null);
 
   const hasActiveSessionResults = hasSearched && leads.length > 0;
   const hasDiscoveryAccess =
@@ -597,6 +613,115 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
     [hasUnlimitedPlan, user]
   );
 
+  const runRedditScrape = useCallback(
+    async (params: {
+      query: string;
+      subreddits: string[];
+      platforms: SocialPlatformId[];
+      buyerIntentOnly: boolean;
+    }) => {
+      if (!user) {
+        pendingRedditScrapeRef.current = params;
+        setPendingQueryLabel(
+          params.query.trim()
+            ? `Social leads for "${params.query.trim()}"`
+            : 'Social buyer-intent feed'
+        );
+        setAuthModalOpen(true);
+        return;
+      }
+
+      if (!account) {
+        pendingRedditScrapeRef.current = params;
+        return;
+      }
+
+      if (!hasUnlimitedPlan && freeSearchesRemaining <= 0) {
+        setUpgradeReason(
+          "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan to continue scanning immediately."
+        );
+        setPricingInitialTab('plans');
+        setPricingModalOpen(true);
+        return;
+      }
+
+      const authResult = await tryConsumeSearch();
+      if (!authResult.allowed) {
+        if (authResult.dailyLimitReached) {
+          setUpgradeReason(
+            authResult.error ||
+              "Today's 3 free searches are used. Resets at 12:00 AM, or upgrade to continue right now."
+          );
+          setPricingInitialTab('plans');
+          setPricingModalOpen(true);
+          return;
+        }
+        setRedditError(
+          authResult.error ||
+            'Search temporarily paused due to high scan activity. Please try again in a few minutes.'
+        );
+        return;
+      }
+
+      setIsScanningReddit(true);
+      setRedditError(null);
+      setHasScannedReddit(true);
+
+      try {
+        const idToken = await user.getIdToken();
+        const res = await fetch('/api/social/scrape', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            uid: user.uid,
+            searchToken: authResult.searchToken,
+            query: params.query,
+            subreddits: params.subreddits,
+            platforms: params.platforms,
+            buyerIntentOnly: params.buyerIntentOnly,
+            tzOffsetMinutes: new Date().getTimezoneOffset(),
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          posts?: RedditLeadPost[];
+          sourcesUsed?: string[];
+          dailyLimitReached?: boolean;
+          error?: string;
+        };
+
+        if (!res.ok || !data.ok) {
+          if (data.dailyLimitReached) {
+            setUpgradeReason(
+              data.error ||
+                "Today's 3 free searches are used. Resets at 12:00 AM, or upgrade to continue right now."
+            );
+            setPricingInitialTab('plans');
+            setPricingModalOpen(true);
+          } else {
+            setRedditError(data.error || 'Unable to scan Reddit right now. Please try again.');
+          }
+          return;
+        }
+
+        setRedditPosts(Array.isArray(data.posts) ? data.posts : []);
+        setRedditSourcesUsed(Array.isArray(data.sourcesUsed) ? data.sourcesUsed : []);
+      } catch (err) {
+        setRedditError(
+          err instanceof Error
+            ? err.message
+            : 'Network error while scanning Reddit.'
+        );
+      } finally {
+        setIsScanningReddit(false);
+      }
+    },
+    [user, account, hasUnlimitedPlan, freeSearchesRemaining, tryConsumeSearch]
+  );
+
   // Resume pending search or paid upgrade prompt seamlessly right after Google Sign-In
   useEffect(() => {
     if (!user || !account) return;
@@ -606,6 +731,14 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       setPendingQueryLabel(null);
       setAuthModalOpen(false);
       void runPlaceSearch(pending);
+      return;
+    }
+    if (pendingRedditScrapeRef.current) {
+      const pendingReddit = pendingRedditScrapeRef.current;
+      pendingRedditScrapeRef.current = null;
+      setPendingQueryLabel(null);
+      setAuthModalOpen(false);
+      void runRedditScrape(pendingReddit);
       return;
     }
     if (pendingUpgradeReasonRef.current) {
@@ -618,7 +751,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         setPricingModalOpen(true);
       }
     }
-  }, [user, account, hasUnlimitedPlan, runPlaceSearch]);
+  }, [user, account, hasUnlimitedPlan, runPlaceSearch, runRedditScrape]);
 
   const handleSubmitSearch = () => {
     setActiveView('discover');
@@ -1296,11 +1429,13 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
   const breadcrumbTitle =
     activeView === 'discover'
       ? 'Discover Leads'
-      : activeView === 'shortlist'
-        ? 'Outreach Shortlist'
-        : activeView === 'conversions'
-          ? 'Conversion Report'
-          : 'Pitch Playbook';
+      : activeView === 'reddit'
+        ? 'Social & Reddit Leads'
+        : activeView === 'shortlist'
+          ? 'Outreach Shortlist'
+          : activeView === 'conversions'
+            ? 'Conversion Report'
+            : 'Pitch Playbook';
 
   const hasActiveAuditFilters = countActiveAuditFilters(auditFilters) > 0;
 
@@ -1362,6 +1497,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           e.preventDefault();
           setAuthModalOpen(false);
           pendingSearchRef.current = null;
+          pendingRedditScrapeRef.current = null;
           pendingUpgradeReasonRef.current = null;
           setPendingQueryLabel(null);
           return;
@@ -1488,6 +1624,10 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           void signInWithGoogle();
         }}
         onOpenWorkspace={() => setShowHomePage(false)}
+        onOpenRedditScraper={() => {
+          setActiveView('reddit');
+          setShowHomePage(false);
+        }}
         onLaunchSearch={(query, location) => {
           setCategoryQuery(query);
           setSelectedIncludedType(undefined);
@@ -1556,6 +1696,30 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                 }`}
               >
                 {leads.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigateWorkspaceView('reddit')}
+            className={`w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center justify-between transition-colors cursor-pointer ${
+              activeView === 'reddit'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <Rss className="w-4 h-4" />
+              Social Leads
+            </span>
+            {redditPosts.length > 0 && (
+              <span
+                className={`text-xs font-mono tabular-nums ${
+                  activeView === 'reddit' ? 'text-slate-300' : 'text-slate-400'
+                }`}
+              >
+                {redditPosts.length}
               </span>
             )}
           </button>
@@ -1782,6 +1946,16 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               <button
                 type="button"
                 onClick={() => {
+                  navigateWorkspaceView('reddit');
+                  setMobileNavOpen(false);
+                }}
+                className="w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 flex items-center justify-between"
+              >
+                <span>Social Leads ({redditPosts.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   setMobileNavOpen(false);
                   navigateWorkspaceView('shortlist');
                 }}
@@ -1898,6 +2072,21 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                navigateWorkspaceView(activeView === 'reddit' ? 'discover' : 'reddit')
+              }
+              className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+                activeView === 'reddit'
+                  ? 'bg-orange-50 border-orange-200 text-orange-800 hover:bg-orange-100'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Rss className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+              <span>{activeView === 'reddit' ? 'Maps Search' : 'Social Leads'}</span>
+            </button>
+
             {/* Hot Lead Audible & Desktop Alert Controls */}
             <div className="hidden md:inline-flex items-center rounded-lg border border-slate-200 bg-white divide-x divide-slate-200 overflow-hidden">
               <button
@@ -2007,24 +2196,26 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               Email & WA APIs
             </button>
 
-            <button
-              type="button"
-              onClick={handleExportCsv}
-              disabled={exportTargetLeads.length === 0}
-              className="px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap cursor-pointer"
-            >
-              {!hasUnlimitedPlan ? (
-                <Lock className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <Download className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span className="hidden sm:inline">
-                {checkedList.length > 0
-                  ? `Export Selected (${checkedList.length})`
-                  : `Export CSV (${exportTargetLeads.length})`}
-              </span>
-              <span className="sm:hidden">CSV ({exportTargetLeads.length})</span>
-            </button>
+            {activeView !== 'reddit' && (
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                disabled={exportTargetLeads.length === 0}
+                className="px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap cursor-pointer"
+              >
+                {!hasUnlimitedPlan ? (
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="hidden sm:inline">
+                  {checkedList.length > 0
+                    ? `Export Selected (${checkedList.length})`
+                    : `Export CSV (${exportTargetLeads.length})`}
+                </span>
+                <span className="sm:hidden">CSV ({exportTargetLeads.length})</span>
+              </button>
+            )}
           </div>
         </header>
 
@@ -2048,7 +2239,19 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
             </div>
           )}
 
-          {activeView === 'playbook' ? (
+          {activeView === 'reddit' ? (
+            <RedditScraperView
+              agency={agencyProfile}
+              posts={redditPosts}
+              sourcesUsed={redditSourcesUsed}
+              isScanning={isScanningReddit}
+              hasScanned={hasScannedReddit}
+              error={redditError}
+              hasUnlimitedPlan={hasUnlimitedPlan}
+              onRequireUpgrade={requirePaidPlan}
+              onScanReddit={(params) => void runRedditScrape(params)}
+            />
+          ) : activeView === 'playbook' ? (
             <PitchTemplatesView
               agency={agencyProfile}
               leads={leads.length > 0 ? leads : shortlistLeads}
@@ -2519,6 +2722,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         onClose={() => {
           setAuthModalOpen(false);
           pendingSearchRef.current = null;
+          pendingRedditScrapeRef.current = null;
           pendingUpgradeReasonRef.current = null;
           setPendingQueryLabel(null);
         }}
