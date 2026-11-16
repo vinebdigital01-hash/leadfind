@@ -432,10 +432,18 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               };
             }
 
+            const idToken = await user?.getIdToken();
             const res = await fetch('/api/places/search-text', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(proxyBody),
+              headers: {
+                'Content-Type': 'application/json',
+                ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+              },
+              body: JSON.stringify({
+                ...proxyBody,
+                searchToken: authResult.searchToken,
+                tzOffsetMinutes: new Date().getTimezoneOffset(),
+              }),
             });
             if (res.ok) {
               const data = await res.json();

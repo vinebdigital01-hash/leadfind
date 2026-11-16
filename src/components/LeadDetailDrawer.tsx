@@ -28,6 +28,7 @@ import {
   User,
   X,
 } from 'lucide-react';
+import { auth } from '../firebase';
 import {
   AgencyProfile,
   BusinessLead,
@@ -197,9 +198,13 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
         if (!socials?.linkedin) socialMissing.push('LinkedIn');
       }
 
+      const idToken = await auth.currentUser?.getIdToken();
       const res = await fetch('/api/ai/lead-summary', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           uid: userId,
           lead: {
@@ -400,9 +405,13 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
     setIsSendingEmail(true);
     setDispatchNotice(null);
     try {
+      const idToken = await auth.currentUser?.getIdToken();
       const res = await fetch('/api/outreach/email', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           uid: userId,
           provider: agency.emailProvider,
@@ -495,9 +504,13 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
     setIsSendingWa(true);
     setDispatchNotice(null);
     try {
+      const idToken = await auth.currentUser?.getIdToken();
       const res = await fetch('/api/outreach/whatsapp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           uid: userId,
           provider: agency.whatsappProvider,

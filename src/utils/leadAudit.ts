@@ -12,6 +12,7 @@ import {
   SearchSourceLink,
   SocialEnrichmentState,
 } from '../types/lead';
+import { auth } from '../firebase';
 
 export const SEARCH_PRESETS: SearchPreset[] = [
   { id: 'dentist', label: 'Dental Clinics', query: 'dental clinic', includedType: 'dentist' },
@@ -371,9 +372,13 @@ export async function enrichLeadWebsiteSocials(params: {
   address?: string;
 }): Promise<SocialEnrichmentState> {
   try {
+    const idToken = await auth.currentUser?.getIdToken();
     const res = await fetch('/api/enrich/social', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
       body: JSON.stringify({
         ...params,
         tzOffsetMinutes: new Date().getTimezoneOffset(),
@@ -459,9 +464,13 @@ export async function searchMultiEngineBusinesses(params: {
   lng?: number | null;
 }): Promise<BusinessLead[]> {
   try {
+    const idToken = await auth.currentUser?.getIdToken();
     const res = await fetch('/api/search/multi-engine', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
       body: JSON.stringify(params),
     });
     if (!res.ok) return [];

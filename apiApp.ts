@@ -50,21 +50,40 @@ function isGeminiQuotaError(err: unknown): boolean {
 }
 
 function isPrivateOrLocalHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
-    lower === 'localhost' ||
-    lower === '127.0.0.1' ||
-    lower === '0.0.0.0' ||
-    lower === '::1' ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    lower.endsWith('.localhost')
+    clean === 'localhost' ||
+    clean === '127.0.0.1' ||
+    clean === '0.0.0.0' ||
+    clean === '::1' ||
+    clean === '::' ||
+    clean === 'metadata.google.internal' ||
+    clean.endsWith('.local') ||
+    clean.endsWith('.internal') ||
+    clean.endsWith('.localhost')
   ) {
     return true;
   }
 
+  // Block IPv4-mapped IPv6 addresses & private/link-local/ULA IPv6 ranges
+  if (clean.includes(':')) {
+    if (
+      clean.startsWith('::ffff:') ||
+      clean.startsWith('fe80:') ||
+      clean.startsWith('fc') ||
+      clean.startsWith('fd')
+    ) {
+      return true;
+    }
+  }
+
+  // Block pure integer / hex / octal IP representations (e.g. 2130706433 or 0x7f000001)
+  if (/^\d+$/.test(clean) || /^0x[0-9a-f]+$/i.test(clean)) {
+    return true;
+  }
+
   // Block private IPv4 ranges
-  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  const ipv4Match = clean.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
     const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
     if (
@@ -73,7 +92,8 @@ function isPrivateOrLocalHostname(hostname: string): boolean {
       a === 0 ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
     ) {
       return true;
     }
@@ -86,6 +106,9 @@ function validatePublicHttpUrl(rawUrl: string): URL | null {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
       return null;
     }
     if (isPrivateOrLocalHostname(parsed.hostname)) {
@@ -386,18 +409,34 @@ async function fetchUrlWithTimeout(url: string, timeoutMs = 4500): Promise<strin
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      method: 'GET',
-      signal: controller.signal,
-      redirect: 'follow',
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Accept: 'text/html,application/xhtml+xml,application/json',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-    });
-    if (!res.ok) return '';
-    return (await res.text()).slice(0, 400000);
+    let currentUrl = url;
+    for (let hop = 0; hop < 3; hop++) {
+      const valid = validatePublicHttpUrl(currentUrl);
+      if (!valid) return '';
+      const res = await fetch(valid.toString(), {
+        method: 'GET',
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/json',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) return '';
+        try {
+          currentUrl = new URL(location, valid.origin).toString();
+          continue;
+        } catch {
+          return '';
+        }
+      }
+      if (!res.ok) return '';
+      return (await res.text()).slice(0, 400000);
+    }
+    return '';
   } catch {
     return '';
   } finally {
@@ -1234,11 +1273,31 @@ const SUBSCRIPTIONS_FILE = path.join(DATA_DIR, 'subscriptions.json');
 const PAYMENT_REQUESTS_FILE = path.join(DATA_DIR, 'payment_requests.json');
 const SEARCH_RATE_LIMIT_FILE = path.join(DATA_DIR, 'search_rate_limits.json');
 const FREE_DAILY_SEARCH_LIMIT = 3;
+const FREE_DAILY_IP_SEARCH_LIMIT = 9;
 const SEARCH_HOURLY_LIMIT = 10;
 const SEARCH_WINDOW_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MIN_DAILY_RESET_INTERVAL_MS = 12 * 60 * 60 * 1000;
 const memoryJsonStores = new Map<string, Record<string, unknown>>();
 const consumedSearchNonces = new Set<string>();
+const burstLimiterMap = new Map<string, { windowStart: number; count: number }>();
+
+function checkBurstLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const current = burstLimiterMap.get(key);
+  if (!current || now - current.windowStart >= windowMs) {
+    if (burstLimiterMap.size > 4000) {
+      burstLimiterMap.clear();
+    }
+    burstLimiterMap.set(key, { windowStart: now, count: 1 });
+    return true;
+  }
+  if (current.count >= maxRequests) {
+    return false;
+  }
+  current.count += 1;
+  return true;
+}
 
 let FIREBASE_WEB_API_KEY =
   process.env.FIREBASE_WEB_API_KEY ||
@@ -1260,12 +1319,18 @@ try {
   // Ignore missing config
 }
 
-const SEARCH_TOKEN_SECRET =
-  process.env.SEARCH_TOKEN_SECRET?.trim() ||
-  process.env.RAZORPAY_KEY_SECRET?.trim() ||
-  process.env.GEMINI_API_KEY?.trim() ||
-  FIREBASE_WEB_API_KEY ||
-  'leadfind-internal-token-secret';
+const SEARCH_TOKEN_SECRET = crypto
+  .createHash('sha256')
+  .update(
+    `${
+      process.env.SEARCH_TOKEN_SECRET?.trim() ||
+      process.env.RAZORPAY_KEY_SECRET?.trim() ||
+      process.env.GEMINI_API_KEY?.trim() ||
+      FIREBASE_WEB_API_KEY ||
+      'leadfind-internal-fallback'
+    }:leadfind-hmac-v2`
+  )
+  .digest('hex');
 
 const ADMIN_EMAIL = 'vinebdigital01@gmail.com';
 
@@ -1295,10 +1360,10 @@ async function verifyFirebaseBearerToken(req: Request): Promise<VerifiedFirebase
     );
     if (!r.ok) return null;
     const data = (await r.json()) as {
-      users?: { localId?: string; email?: string; emailVerified?: boolean }[];
+      users?: { localId?: string; email?: string; emailVerified?: boolean; disabled?: boolean }[];
     };
     const u = data.users?.[0];
-    if (!u?.localId) return null;
+    if (!u?.localId || u.disabled || !u.emailVerified) return null;
     return {
       uid: u.localId,
       email: (u.email || '').trim().toLowerCase(),
@@ -1458,6 +1523,7 @@ interface SearchRateLimitRecord {
   hourlyTimestamps: number[];
   resetVersion?: number;
   lastSearchAtMs?: number;
+  lockedTzOffsetMinutes?: number;
 }
 
 function readSearchRateLimits(): Record<string, SearchRateLimitRecord | number[]> {
@@ -1563,6 +1629,7 @@ function syncUserLimitRecord(
       nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
       hourlyTimestamps: validHourly,
       resetVersion: CURRENT_FREE_RESET_VERSION,
+      lockedTzOffsetMinutes: tzOffsetMinutes,
     };
     changed = true;
   } else if (
@@ -1577,6 +1644,10 @@ function syncUserLimitRecord(
         : 0;
     const rawVersion =
       typeof raw.resetVersion === 'number' ? raw.resetVersion : 1;
+    const lockedTz =
+      typeof raw.lockedTzOffsetMinutes === 'number'
+        ? raw.lockedTzOffsetMinutes
+        : tzOffsetMinutes;
 
     // Immediate reset for any user who exhausted their searches before CURRENT_FREE_RESET_VERSION
     if (
@@ -1589,9 +1660,10 @@ function syncUserLimitRecord(
         nextResetAtMs:
           raw.nextResetAtMs > now
             ? raw.nextResetAtMs
-            : computeNextMidnightMs(now, tzOffsetMinutes),
+            : computeNextMidnightMs(now, lockedTz),
         hourlyTimestamps: [],
         resetVersion: CURRENT_FREE_RESET_VERSION,
+        lockedTzOffsetMinutes: lockedTz,
       };
       changed = true;
     } else {
@@ -1612,6 +1684,7 @@ function syncUserLimitRecord(
           typeof raw.lastSearchAtMs === 'number' && Number.isFinite(raw.lastSearchAtMs)
             ? raw.lastSearchAtMs
             : undefined,
+        lockedTzOffsetMinutes: lockedTz,
       };
       if (rawVersion < CURRENT_FREE_RESET_VERSION) {
         changed = true;
@@ -1624,18 +1697,28 @@ function syncUserLimitRecord(
       nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
       hourlyTimestamps: [],
       resetVersion: CURRENT_FREE_RESET_VERSION,
+      lockedTzOffsetMinutes: tzOffsetMinutes,
     };
     changed = true;
   }
 
-  // Daily 12:00 AM reset applies to ALL users (both free and paid)
+  // Daily 12:00 AM reset applies to ALL users (both free and paid),
+  // using lockedTzOffsetMinutes to prevent timezone spoofing resets.
   if (now >= record.nextResetAtMs) {
+    const effectiveTz =
+      record.dailyCount === 0
+        ? tzOffsetMinutes
+        : record.lockedTzOffsetMinutes ?? tzOffsetMinutes;
     record = {
       dailyCount: 0,
       lastResetAtMs: now,
-      nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+      nextResetAtMs: Math.max(
+        now + MIN_DAILY_RESET_INTERVAL_MS,
+        computeNextMidnightMs(now, effectiveTz)
+      ),
       hourlyTimestamps: [],
       resetVersion: CURRENT_FREE_RESET_VERSION,
+      lockedTzOffsetMinutes: effectiveTz,
     };
     changed = true;
   }
@@ -1644,20 +1727,132 @@ function syncUserLimitRecord(
   return { record, changed };
 }
 
+// HMAC-signed HttpOnly quota cookie so multi-instance / serverless cold starts still enforce 3 free/day per browser
+interface SignedQuotaCookiePayload {
+  uid: string;
+  dailyCount: number;
+  lastResetAtMs: number;
+  nextResetAtMs: number;
+  lastSearchAtMs?: number;
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie || '';
+  const out: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+function readSignedQuotaCookie(req: Request, uid: string): SignedQuotaCookiePayload | null {
+  try {
+    const raw = parseCookies(req).lf_q;
+    if (!raw) return null;
+    const dot = raw.lastIndexOf('.');
+    if (dot <= 0) return null;
+    const b64 = raw.slice(0, dot);
+    const sig = raw.slice(dot + 1);
+    const expectedSig = crypto
+      .createHmac('sha256', SEARCH_TOKEN_SECRET)
+      .update(b64)
+      .digest('hex')
+      .slice(0, 24);
+    if (
+      sig.length !== expectedSig.length ||
+      !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))
+    ) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8')) as SignedQuotaCookiePayload;
+    if (
+      !parsed ||
+      parsed.uid !== uid ||
+      typeof parsed.dailyCount !== 'number' ||
+      typeof parsed.nextResetAtMs !== 'number' ||
+      Date.now() >= parsed.nextResetAtMs
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function setSignedQuotaCookie(
+  res: Response,
+  req: Request,
+  payload: SignedQuotaCookiePayload
+): void {
+  try {
+    const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', SEARCH_TOKEN_SECRET)
+      .update(b64)
+      .digest('hex')
+      .slice(0, 24);
+    const maxAgeSec = Math.max(60, Math.ceil((payload.nextResetAtMs - Date.now()) / 1000));
+    const isHttps =
+      req.secure || req.headers['x-forwarded-proto'] === 'https' || IS_SERVERLESS;
+    const cookieParts = [
+      `lf_q=${b64}.${sig}`,
+      'Path=/',
+      `Max-Age=${maxAgeSec}`,
+      'HttpOnly',
+      'SameSite=Lax',
+    ];
+    if (isHttps) cookieParts.push('Secure');
+    res.setHeader('Set-Cookie', cookieParts.join('; '));
+  } catch {
+    // Ignore cookie serialization issues
+  }
+}
+
 function getSearchQuotaState(
   rateKey: string,
   isPaid: boolean,
-  tzOffsetMinutes: number
+  tzOffsetMinutes: number,
+  cookieQuota?: SignedQuotaCookiePayload | null
 ): {
   freeDailyLimit: number;
   freeSearchesUsed: number;
   freeSearchesRemaining: number;
   nextResetAt: string;
+  nextResetAtMs: number;
+  lastResetAtMs: number;
+  lastSearchAtMs?: number;
 } {
   const now = Date.now();
   const store = readSearchRateLimits();
   const { record, changed } = syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now);
-  if (changed) {
+  let mergedChanged = changed;
+  if (cookieQuota && cookieQuota.dailyCount >= record.dailyCount && now < cookieQuota.nextResetAtMs) {
+    const nextDaily = Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(cookieQuota.dailyCount));
+    if (nextDaily > record.dailyCount) {
+      record.dailyCount = nextDaily;
+      mergedChanged = true;
+    }
+    if (cookieQuota.nextResetAtMs > record.nextResetAtMs) {
+      record.nextResetAtMs = cookieQuota.nextResetAtMs;
+      mergedChanged = true;
+    }
+    if (
+      typeof cookieQuota.lastSearchAtMs === 'number' &&
+      (!record.lastSearchAtMs || cookieQuota.lastSearchAtMs > record.lastSearchAtMs)
+    ) {
+      record.lastSearchAtMs = cookieQuota.lastSearchAtMs;
+      mergedChanged = true;
+    }
+    if (mergedChanged) {
+      store[rateKey] = record;
+    }
+  }
+  if (mergedChanged) {
     try {
       writeSearchRateLimits(store);
     } catch {
@@ -1673,23 +1868,32 @@ function getSearchQuotaState(
     freeSearchesUsed: used,
     freeSearchesRemaining: remaining,
     nextResetAt: new Date(record.nextResetAtMs).toISOString(),
+    nextResetAtMs: record.nextResetAtMs,
+    lastResetAtMs: record.lastResetAtMs,
+    lastSearchAtMs: record.lastSearchAtMs,
   };
 }
 
 function getClientIp(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  const raw = Array.isArray(forwarded)
-    ? forwarded[0]
-    : typeof forwarded === 'string'
-      ? forwarded.split(',')[0]
-      : req.ip;
-  return (raw || 'unknown').trim();
+  const realIp = req.headers['x-real-ip'];
+  if (IS_SERVERLESS && typeof realIp === 'string' && realIp.trim()) {
+    return realIp.trim();
+  }
+  if (!IS_SERVERLESS && req.socket?.remoteAddress) {
+    return req.socket.remoteAddress.trim();
+  }
+  return (req.ip || req.socket?.remoteAddress || 'unknown').trim();
 }
 
-function createSignedSearchToken(): string {
-  const exp = Date.now() + 2 * 60 * 1000;
+function hashUidTag(uid: string): string {
+  return crypto.createHash('sha256').update(uid).digest('hex').slice(0, 12);
+}
+
+function createSignedSearchToken(uid: string): string {
+  const exp = Date.now() + 60 * 1000;
   const nonce = crypto.randomBytes(8).toString('hex');
-  const payload = `${exp}.${nonce}`;
+  const uidTag = hashUidTag(uid);
+  const payload = `${exp}.${nonce}.${uidTag}`;
   const sig = crypto
     .createHmac('sha256', SEARCH_TOKEN_SECRET)
     .update(payload)
@@ -1698,10 +1902,54 @@ function createSignedSearchToken(): string {
   return `${payload}.${sig}`;
 }
 
+function verifySearchTokenForUid(
+  token: unknown,
+  uid: string,
+  options: { consume: boolean; scope?: string }
+): boolean {
+  if (!token || typeof token !== 'string' || !uid) return false;
+  const parts = token.split('.');
+  if (parts.length !== 4) return false;
+  const [expStr, nonce, uidTag, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= Date.now() || !nonce || !uidTag || !sig) {
+    return false;
+  }
+  if (uidTag !== hashUidTag(uid)) {
+    return false;
+  }
+  const expectedSig = crypto
+    .createHmac('sha256', SEARCH_TOKEN_SECRET)
+    .update(`${expStr}.${nonce}.${uidTag}`)
+    .digest('hex')
+    .slice(0, 24);
+  if (
+    sig.length !== expectedSig.length ||
+    !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))
+  ) {
+    return false;
+  }
+  const scopedNonce = `${options.scope || 'default'}:${nonce}`;
+  if (consumedSearchNonces.has(scopedNonce)) {
+    return false;
+  }
+  if (options.consume) {
+    consumedSearchNonces.add(scopedNonce);
+    if (consumedSearchNonces.size > 1000) {
+      const first = consumedSearchNonces.values().next().value;
+      if (first) consumedSearchNonces.delete(first);
+    }
+  }
+  return true;
+}
+
 function consumeSearchRateLimit(
   rateKey: string,
   isPaid: boolean,
-  tzOffsetMinutes: number
+  tzOffsetMinutes: number,
+  uidForToken: string,
+  clientIp?: string,
+  cookieQuota?: SignedQuotaCookiePayload | null
 ): {
   allowed: boolean;
   dailyLimitReached?: boolean;
@@ -1709,14 +1957,40 @@ function consumeSearchRateLimit(
   freeSearchesUsed: number;
   freeSearchesRemaining: number;
   nextResetAt: string;
+  nextResetAtMs: number;
+  lastResetAtMs: number;
+  lastSearchAtMs?: number;
   searchToken?: string;
 } {
   const now = Date.now();
   const store = readSearchRateLimits();
   const { record } = syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now);
+
+  // Merge signed browser cookie state if container restarted or hit another serverless instance
+  if (cookieQuota && cookieQuota.dailyCount > record.dailyCount && now < cookieQuota.nextResetAtMs) {
+    record.dailyCount = Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(cookieQuota.dailyCount));
+    record.nextResetAtMs = Math.max(record.nextResetAtMs, cookieQuota.nextResetAtMs);
+  }
   const nextResetIso = new Date(record.nextResetAtMs).toISOString();
 
   if (!isPaid) {
+    // Secondary IP guard to deter multi-account throwaway Gmail farming
+    const ipKey = clientIp && clientIp !== 'unknown' ? `ip:${clientIp}` : '';
+    if (ipKey) {
+      const { record: ipRec } = syncUserLimitRecord(store, ipKey, tzOffsetMinutes, now);
+      if (ipRec.dailyCount >= FREE_DAILY_IP_SEARCH_LIMIT) {
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil((ipRec.nextResetAtMs - now) / 1000)),
+          freeSearchesUsed: record.dailyCount,
+          freeSearchesRemaining: Math.max(0, FREE_DAILY_SEARCH_LIMIT - record.dailyCount),
+          nextResetAt: nextResetIso,
+          nextResetAtMs: record.nextResetAtMs,
+          lastResetAtMs: record.lastResetAtMs,
+        };
+      }
+    }
+
     if (record.dailyCount >= FREE_DAILY_SEARCH_LIMIT) {
       store[rateKey] = record;
       try {
@@ -1731,12 +2005,18 @@ function consumeSearchRateLimit(
         freeSearchesUsed: record.dailyCount,
         freeSearchesRemaining: 0,
         nextResetAt: nextResetIso,
+        nextResetAtMs: record.nextResetAtMs,
+        lastResetAtMs: record.lastResetAtMs,
       };
     }
 
     record.dailyCount += 1;
     record.lastSearchAtMs = now;
     store[rateKey] = record;
+    if (ipKey && store[ipKey] && !Array.isArray(store[ipKey])) {
+      (store[ipKey] as SearchRateLimitRecord).dailyCount += 1;
+      (store[ipKey] as SearchRateLimitRecord).lastSearchAtMs = now;
+    }
     try {
       writeSearchRateLimits(store);
     } catch {
@@ -1749,7 +2029,10 @@ function consumeSearchRateLimit(
       freeSearchesUsed: record.dailyCount,
       freeSearchesRemaining: Math.max(0, FREE_DAILY_SEARCH_LIMIT - record.dailyCount),
       nextResetAt: nextResetIso,
-      searchToken: createSignedSearchToken(),
+      nextResetAtMs: record.nextResetAtMs,
+      lastResetAtMs: record.lastResetAtMs,
+      lastSearchAtMs: record.lastSearchAtMs,
+      searchToken: createSignedSearchToken(uidForToken),
     };
   }
 
@@ -1778,6 +2061,9 @@ function consumeSearchRateLimit(
       freeSearchesUsed: 0,
       freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
       nextResetAt: nextResetIso,
+      nextResetAtMs: record.nextResetAtMs,
+      lastResetAtMs: record.lastResetAtMs,
+      lastSearchAtMs: record.lastSearchAtMs,
     };
   }
 
@@ -1797,49 +2083,37 @@ function consumeSearchRateLimit(
     freeSearchesUsed: 0,
     freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
     nextResetAt: nextResetIso,
-    searchToken: createSignedSearchToken(),
+    nextResetAtMs: record.nextResetAtMs,
+    lastResetAtMs: record.lastResetAtMs,
+    lastSearchAtMs: record.lastSearchAtMs,
+    searchToken: createSignedSearchToken(uidForToken),
   };
-}
-
-function consumeValidSearchToken(token?: string): boolean {
-  if (!token || typeof token !== 'string') return false;
-  const parts = token.split('.');
-  if (parts.length !== 3) return false;
-  const [expStr, nonce, sig] = parts;
-  const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp <= Date.now() || !nonce || !sig) {
-    return false;
-  }
-  const expectedSig = crypto
-    .createHmac('sha256', SEARCH_TOKEN_SECRET)
-    .update(`${expStr}.${nonce}`)
-    .digest('hex')
-    .slice(0, 24);
-  if (
-    sig.length !== expectedSig.length ||
-    !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))
-  ) {
-    return false;
-  }
-  if (consumedSearchNonces.has(nonce)) {
-    return false;
-  }
-  consumedSearchNonces.add(nonce);
-  if (consumedSearchNonces.size > 500) {
-    const first = consumedSearchNonces.values().next().value;
-    if (first) consumedSearchNonces.delete(first);
-  }
-  return true;
 }
 
 function hasActiveFreeEnrichmentAccess(
   uid: string | undefined,
-  tzOffsetMinutes: number
+  tzOffsetMinutes: number,
+  cookieQuota?: SignedQuotaCookiePayload | null
 ): boolean {
   if (!uid) return false;
   const now = Date.now();
   const store = readSearchRateLimits();
   const { record, changed } = syncUserLimitRecord(store, `uid:${uid}`, tzOffsetMinutes, now);
+  if (cookieQuota && cookieQuota.dailyCount >= record.dailyCount && now < cookieQuota.nextResetAtMs) {
+    if (cookieQuota.dailyCount > record.dailyCount) {
+      record.dailyCount = Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(cookieQuota.dailyCount));
+    }
+    if (cookieQuota.nextResetAtMs > record.nextResetAtMs) {
+      record.nextResetAtMs = cookieQuota.nextResetAtMs;
+    }
+    if (
+      typeof cookieQuota.lastSearchAtMs === 'number' &&
+      (!record.lastSearchAtMs || cookieQuota.lastSearchAtMs > record.lastSearchAtMs)
+    ) {
+      record.lastSearchAtMs = cookieQuota.lastSearchAtMs;
+    }
+    store[`uid:${uid}`] = record;
+  }
   if (changed) {
     try {
       writeSearchRateLimits(store);
@@ -1881,20 +2155,36 @@ export function createApiApp(): express.Express {
   // Backend search authorization & daily 12:00 AM reset enforcement
   app.post('/api/search/authorize', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    const { uid: bodyUidRaw, tzOffsetMinutes: rawTz } = (req.body || {}) as {
-      uid?: unknown;
-      tzOffsetMinutes?: unknown;
-    };
-    const bodyUid = typeof bodyUidRaw === 'string' ? bodyUidRaw.trim() : '';
-    const uid = verifiedUser?.uid || bodyUid;
-    if (!uid) {
-      res.status(401).json({ ok: false, error: 'Sign in required to run a search.' });
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in with Google required to run a search.' });
       return;
     }
 
+    const { tzOffsetMinutes: rawTz } = (req.body || {}) as {
+      tzOffsetMinutes?: unknown;
+    };
+    const uid = verifiedUser.uid;
     const tzOffsetMinutes = normalizeTzOffsetMinutes(rawTz);
     const isPaid = Boolean(getActiveSubscription(uid));
-    const result = consumeSearchRateLimit(`uid:${uid}`, isPaid, tzOffsetMinutes);
+    const cookieQuota = readSignedQuotaCookie(req, uid);
+    const result = consumeSearchRateLimit(
+      `uid:${uid}`,
+      isPaid,
+      tzOffsetMinutes,
+      uid,
+      getClientIp(req),
+      cookieQuota
+    );
+
+    if (!isPaid) {
+      setSignedQuotaCookie(res, req, {
+        uid,
+        dailyCount: result.freeSearchesUsed,
+        lastResetAtMs: result.lastResetAtMs,
+        nextResetAtMs: result.nextResetAtMs,
+        lastSearchAtMs: result.lastSearchAtMs,
+      });
+    }
 
     if (!result.allowed) {
       if (result.dailyLimitReached) {
@@ -1933,22 +2223,31 @@ export function createApiApp(): express.Express {
   // Server-authoritative payment status & daily search quota check
   app.get('/api/payments/status', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    const queryUid = typeof req.query.uid === 'string' ? req.query.uid.trim() : '';
-    const uid = verifiedUser?.uid || queryUid;
-    if (!uid) {
-      res.status(400).json({ ok: false, error: 'Authentication or uid is required.' });
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Valid Firebase session token is required.' });
       return;
     }
 
+    const uid = verifiedUser.uid;
     const tzOffsetMinutes = normalizeTzOffsetMinutes(req.query.tzOffsetMinutes);
     const active = getActiveSubscription(uid);
-    const quota = getSearchQuotaState(`uid:${uid}`, Boolean(active), tzOffsetMinutes);
+    const cookieQuota = readSignedQuotaCookie(req, uid);
+    const quota = getSearchQuotaState(`uid:${uid}`, Boolean(active), tzOffsetMinutes, cookieQuota);
+    if (!active) {
+      setSignedQuotaCookie(res, req, {
+        uid,
+        dailyCount: quota.freeSearchesUsed,
+        lastResetAtMs: quota.lastResetAtMs,
+        nextResetAtMs: quota.nextResetAtMs,
+        lastSearchAtMs: quota.lastSearchAtMs,
+      });
+    }
     const latestRequest = getLatestRequestForUid(uid);
     const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
     const razorpayEnabled = Boolean(
       razorpayKeyId && process.env.RAZORPAY_KEY_SECRET?.trim()
     );
-    const adminUser = Boolean(verifiedUser && isAdminEmail(verifiedUser.email));
+    const adminUser = Boolean(verifiedUser.emailVerified && isAdminEmail(verifiedUser.email));
     const allActiveSubs = adminUser
       ? Object.values(readSubscriptions()).filter((s) => getActiveSubscription(s.uid) !== null)
       : [];
@@ -2021,6 +2320,23 @@ export function createApiApp(): express.Express {
     }
 
     const requests = readPaymentRequests();
+    const userPendingCount = Object.values(requests).filter(
+      (r) => r.uid === verifiedUser.uid && r.status === 'pending'
+    ).length;
+    if (userPendingCount >= 3) {
+      res.status(429).json({
+        ok: false,
+        error: 'You already have 3 UTR verification requests awaiting review. Please wait for review before submitting another.',
+      });
+      return;
+    }
+    if (!checkBurstLimit(`utr_submit:${verifiedUser.uid}`, 5, 60 * 60 * 1000)) {
+      res.status(429).json({
+        ok: false,
+        error: 'Too many UTR submissions in the last hour. Please try again later.',
+      });
+      return;
+    }
     const existing = requests[utrCheck.normalized];
     if (existing) {
       if (existing.uid !== verifiedUser.uid) {
@@ -2217,7 +2533,7 @@ export function createApiApp(): express.Express {
   // Admin: List pending/reviewed UTR requests + active subscriptions + exhausted free limit count
   app.get('/api/admin/payments', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: 'Admin access required.' });
       return;
     }
@@ -2248,7 +2564,7 @@ export function createApiApp(): express.Express {
   // Admin: Reset free search limits immediately for exhausted users (or all users)
   app.post('/api/admin/limits/reset', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: 'Admin access required.' });
       return;
     }
@@ -2260,7 +2576,7 @@ export function createApiApp(): express.Express {
   // Admin: Approve a verified 12-digit UTR & activate that user's paid plan
   app.post('/api/admin/payments/approve', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: 'Admin access required.' });
       return;
     }
@@ -2304,7 +2620,7 @@ export function createApiApp(): express.Express {
   // Admin: Reject a fake / unreceived UTR
   app.post('/api/admin/payments/reject', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: 'Admin access required.' });
       return;
     }
@@ -2336,7 +2652,7 @@ export function createApiApp(): express.Express {
   // Admin: Revoke one user or remove ALL users from paid plans
   app.post('/api/admin/payments/revoke', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: 'Admin access required.' });
       return;
     }
@@ -2355,6 +2671,11 @@ export function createApiApp(): express.Express {
 
   // AI-powered lead audit & note summarizer + tailored ice-breaker generator
   app.post('/api/ai/lead-summary', async (req: Request, res: Response) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in with Google required.' });
+      return;
+    }
     if (!ai) {
       res.status(503).json({
         ok: false,
@@ -2363,8 +2684,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const { uid, lead, notes, agencyName, senderName, offerSummary } = req.body as {
-      uid?: string;
+    const { lead, notes, agencyName, senderName, offerSummary } = req.body as {
       lead?: {
         name?: string;
         category?: string;
@@ -2388,12 +2708,17 @@ export function createApiApp(): express.Express {
       offerSummary?: string;
     };
 
-    if (!getActiveSubscription(uid)) {
+    if (!getActiveSubscription(verifiedUser.uid)) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,
         error: 'Active paid plan (₹99/week or ₹199/month) verified on server is required for AI Lead Audit & Ice-Breakers.',
       });
+      return;
+    }
+
+    if (!checkBurstLimit(`ai_summary:${verifiedUser.uid}`, 40, 60 * 60 * 1000)) {
+      res.status(429).json({ ok: false, error: 'AI summary rate limit reached. Please try again in a few minutes.' });
       return;
     }
 
@@ -2415,16 +2740,16 @@ export function createApiApp(): express.Express {
     }
 
     const prompt = [
-      `Business Name: ${lead.name}`,
-      `Category: ${lead.category || 'Local Business'}`,
-      `Location: ${lead.shortAddress || 'Local area'}`,
+      `Business Name: ${String(lead.name).slice(0, 140)}`,
+      `Category: ${String(lead.category || 'Local Business').slice(0, 80)}`,
+      `Location: ${String(lead.shortAddress || 'Local area').slice(0, 160)}`,
       `Priority Score: ${lead.priorityScore ?? 'N/A'}/100`,
-      `Rating: ${lead.rating !== null && lead.rating !== undefined ? `${lead.rating.toFixed(1)} stars (${lead.userRatingCount ?? 0} reviews)` : `Unrated (${lead.userRatingCount ?? 0} reviews)`}`,
-      `GMB Status: ${lead.gmbStatusLabel || 'Audited'}`,
-      `Website URL: ${lead.websiteUri || 'NONE (Missing Website)'}`,
-      `Missing Digital Assets / Gaps: ${missingAssets.length > 0 ? missingAssets.join('; ') : 'Minimal profile gaps (website & core GBP info present)'}`,
-      `Agency User Notes: ${notes?.trim() ? notes.trim() : 'No manual call/CRM notes added yet.'}`,
-      `Pitching Agency: ${agencyName || 'Digital Agency'} (${senderName || 'Team'}) offering ${offerSummary || 'websites, GMB SEO, and social growth'}.`,
+      `Rating: ${typeof lead.rating === 'number' ? `${lead.rating.toFixed(1)} stars (${lead.userRatingCount ?? 0} reviews)` : `Unrated (${lead.userRatingCount ?? 0} reviews)`}`,
+      `GMB Status: ${String(lead.gmbStatusLabel || 'Audited').slice(0, 60)}`,
+      `Website URL: ${String(lead.websiteUri || 'NONE (Missing Website)').slice(0, 200)}`,
+      `Missing Digital Assets / Gaps: ${missingAssets.length > 0 ? missingAssets.slice(0, 8).join('; ').slice(0, 500) : 'Minimal profile gaps (website & core GBP info present)'}`,
+      `Agency User Notes: ${notes?.trim() ? notes.trim().slice(0, 1500) : 'No manual call/CRM notes added yet.'}`,
+      `Pitching Agency: ${String(agencyName || 'Digital Agency').slice(0, 100)} (${String(senderName || 'Team').slice(0, 80)}) offering ${String(offerSummary || 'websites, GMB SEO, and social growth').slice(0, 250)}.`,
     ].join('\n');
 
     try {
@@ -2499,19 +2824,24 @@ export function createApiApp(): express.Express {
   // Combines website multi-page crawl (/contact, /about, /team), DuckDuckGo Search, LinkedIn discovery, and Gemini Google Search Grounding
   app.post('/api/enrich/social', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    const { uid, websiteUri, businessName, category, address, tzOffsetMinutes } = req.body as {
-      uid?: string;
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in with Google required for lead enrichment.' });
+      return;
+    }
+    const { websiteUri, businessName, category, address, tzOffsetMinutes } = req.body as {
       websiteUri?: string | null;
       businessName?: string;
       category?: string;
       address?: string;
       tzOffsetMinutes?: number;
     };
-    const resolvedUid = verifiedUser?.uid || (typeof uid === 'string' ? uid.trim() : '');
+    const resolvedUid = verifiedUser.uid;
     const hasPaid = Boolean(getActiveSubscription(resolvedUid));
+    const cookieQuota = readSignedQuotaCookie(req, resolvedUid);
     const hasFreeAccess = hasActiveFreeEnrichmentAccess(
       resolvedUid,
-      normalizeTzOffsetMinutes(tzOffsetMinutes)
+      normalizeTzOffsetMinutes(tzOffsetMinutes),
+      cookieQuota
     );
 
     if (!hasPaid && !hasFreeAccess) {
@@ -2520,6 +2850,15 @@ export function createApiApp(): express.Express {
         requiresUpgrade: true,
         error:
           "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month).",
+      });
+      return;
+    }
+
+    const enrichCap = hasPaid ? 120 : 30;
+    if (!checkBurstLimit(`enrich:${resolvedUid}`, enrichCap, 60 * 60 * 1000)) {
+      res.status(429).json({
+        ok: false,
+        error: 'Enrichment rate limit reached. Please wait a few minutes before enriching more leads.',
       });
       return;
     }
@@ -2869,7 +3208,12 @@ export function createApiApp(): express.Express {
 
   app.get('/api/places/autocomplete', async (req: Request, res: Response) => {
     try {
-      const input = String(req.query.input || '').trim();
+      const clientIp = getClientIp(req);
+      if (!checkBurstLimit(`places_ac:${clientIp}`, 60, 60 * 1000)) {
+        res.status(429).json({ suggestions: [], error: 'Autocomplete rate limit reached.' });
+        return;
+      }
+      const input = String(req.query.input || '').trim().slice(0, 120);
       if (!input || input.length < 2) {
         res.json({ suggestions: [] });
         return;
@@ -2990,12 +3334,18 @@ export function createApiApp(): express.Express {
 
   app.get('/api/places/photo', async (req: Request, res: Response) => {
     try {
-      const name = String(req.query.name || '');
-      if (!name) {
-        res.status(400).send('Missing name');
+      const clientIp = getClientIp(req);
+      if (!checkBurstLimit(`places_photo:${clientIp}`, 120, 60 * 1000)) {
+        res.status(429).send('Rate limit exceeded');
         return;
       }
-      const maxWidthPx = Number(req.query.maxWidthPx) || 640;
+      const name = String(req.query.name || '').trim();
+      if (!/^places\/[A-Za-z0-9_-]{4,200}\/photos\/[A-Za-z0-9_-]{4,300}$/.test(name)) {
+        res.status(400).send('Invalid photo resource name');
+        return;
+      }
+      const rawPx = Number(req.query.maxWidthPx) || 640;
+      const maxWidthPx = Math.max(64, Math.min(1200, Math.round(rawPx)));
       const url = `https://places.googleapis.com/v1/${name}/media?maxWidthPx=${maxWidthPx}&key=${PLACES_API_KEY}`;
       const photoResp = await fetch(url);
       if (!photoResp.ok) {
@@ -3014,6 +3364,11 @@ export function createApiApp(): express.Express {
 
   app.get('/api/places/details', async (req: Request, res: Response) => {
     try {
+      const clientIp = getClientIp(req);
+      if (!checkBurstLimit(`places_details:${clientIp}`, 45, 60 * 1000)) {
+        res.status(429).json({ error: 'Details rate limit reached.' });
+        return;
+      }
       const placeId = String(req.query.placeId || '').trim();
       if (!placeId) {
         res.status(400).json({ error: 'placeId is required' });
@@ -3023,7 +3378,7 @@ export function createApiApp(): express.Express {
         const rest = placeId.slice(4);
         const firstColon = rest.indexOf(':');
         const coordsPart = firstColon >= 0 ? rest.slice(0, firstColon) : rest;
-        const label = firstColon >= 0 ? rest.slice(firstColon + 1) : '';
+        const label = firstColon >= 0 ? rest.slice(firstColon + 1, firstColon + 200) : '';
         const [latStr, lngStr] = coordsPart.split(',');
         const lat = Number(latStr);
         const lng = Number(lngStr);
@@ -3041,6 +3396,10 @@ export function createApiApp(): express.Express {
           });
           return;
         }
+      }
+      if (!/^[A-Za-z0-9_-]{4,256}$/.test(placeId)) {
+        res.status(400).json({ error: 'Invalid placeId format.' });
+        return;
       }
       const response = await fetch(
         `https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`,
@@ -3060,14 +3419,39 @@ export function createApiApp(): express.Express {
 
   app.post('/api/places/search-text', async (req: Request, res: Response) => {
     try {
-      const { textQuery, locationBias, locationRestriction, includedType, minRating, openNow, maxResultCount } = req.body || {};
+      const verifiedUser = await verifyFirebaseBearerToken(req);
+      if (!verifiedUser) {
+        res.status(401).json({ error: 'Sign in with Google required for business scan.' });
+        return;
+      }
+      const { searchToken, textQuery, locationBias, locationRestriction, includedType, minRating, openNow, maxResultCount } = (req.body || {}) as {
+        searchToken?: string;
+        textQuery?: string;
+        locationBias?: unknown;
+        locationRestriction?: unknown;
+        includedType?: string;
+        minRating?: number;
+        openNow?: boolean;
+        maxResultCount?: number;
+      };
+      const uid = verifiedUser.uid;
+      const isPaidUser = Boolean(getActiveSubscription(uid));
+      const tokenOk = verifySearchTokenForUid(searchToken, uid, { consume: true, scope: 'places_text' });
+      if (!tokenOk) {
+        res.status(403).json({ error: 'Valid single-use search authorization token is required.' });
+        return;
+      }
+      if (!checkBurstLimit(`places_text:${uid}`, isPaidUser ? 30 : 12, 60 * 60 * 1000)) {
+        res.status(429).json({ error: 'Search temporarily paused due to high scan activity.' });
+        return;
+      }
       const requestBody: Record<string, unknown> = {
-        textQuery: String(textQuery || 'local business').trim(),
-        maxResultCount: Math.min(Number(maxResultCount) || 10, 20),
+        textQuery: String(textQuery || 'local business').trim().slice(0, 140),
+        maxResultCount: Math.min(Math.max(1, Number(maxResultCount) || 10), 20),
         languageCode: 'en',
       };
-      if (includedType) requestBody.includedType = includedType;
-      if (minRating) requestBody.minRating = Number(minRating);
+      if (includedType && typeof includedType === 'string') requestBody.includedType = includedType.slice(0, 60);
+      if (minRating) requestBody.minRating = Math.max(1, Math.min(5, Number(minRating)));
       if (openNow) requestBody.openNow = Boolean(openNow);
       if (locationBias) requestBody.locationBias = locationBias;
       if (locationRestriction) requestBody.locationRestriction = locationRestriction;
@@ -3092,8 +3476,11 @@ export function createApiApp(): express.Express {
   // Multi-Engine Business Discovery (Bing Maps, Google Web Search, DuckDuckGo & OSM Directories)
   app.post('/api/search/multi-engine', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    const { uid, searchToken, query, locationLabel, lat, lng, tzOffsetMinutes } = req.body as {
-      uid?: string;
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in with Google required to run a search.' });
+      return;
+    }
+    const { searchToken, query, locationLabel, lat, lng, tzOffsetMinutes } = req.body as {
       searchToken?: string;
       query?: string;
       locationLabel?: string;
@@ -3101,14 +3488,16 @@ export function createApiApp(): express.Express {
       lng?: number | null;
       tzOffsetMinutes?: number;
     };
-    const resolvedUid = verifiedUser?.uid || (typeof uid === 'string' ? uid.trim() : '');
+    const resolvedUid = verifiedUser.uid;
     const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
-    if (!consumeValidSearchToken(searchToken)) {
-      const rateKey = resolvedUid ? `uid:${resolvedUid}` : `ip:${getClientIp(req)}`;
+    if (!verifySearchTokenForUid(searchToken, resolvedUid, { consume: true, scope: 'search' })) {
       const limitCheck = consumeSearchRateLimit(
-        rateKey,
+        `uid:${resolvedUid}`,
         isPaidUser,
-        normalizeTzOffsetMinutes(tzOffsetMinutes)
+        normalizeTzOffsetMinutes(tzOffsetMinutes),
+        resolvedUid,
+        getClientIp(req),
+        readSignedQuotaCookie(req, resolvedUid)
       );
       if (!limitCheck.allowed) {
         res.status(429).json({
@@ -3127,8 +3516,8 @@ export function createApiApp(): express.Express {
       }
     }
 
-    const trimmedQuery = (query || '').trim();
-    const trimmedLoc = (locationLabel || '').trim();
+    const trimmedQuery = (query || '').trim().slice(0, 120);
+    const trimmedLoc = (locationLabel || '').trim().slice(0, 120);
     if (!trimmedQuery) {
       res.status(400).json({ ok: false, error: 'Search query is required.' });
       return;
@@ -3383,8 +3772,11 @@ export function createApiApp(): express.Express {
   // Zero-API-Key Multi-Platform Social & Community Buyer-Intent Scraper
   const handleSocialScrape = async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in with Google required for social lead scanning.' });
+      return;
+    }
     const {
-      uid,
       searchToken,
       query,
       subreddits,
@@ -3392,7 +3784,6 @@ export function createApiApp(): express.Express {
       buyerIntentOnly = true,
       tzOffsetMinutes,
     } = req.body as {
-      uid?: string;
       searchToken?: string;
       query?: string;
       subreddits?: string[];
@@ -3401,7 +3792,7 @@ export function createApiApp(): express.Express {
       tzOffsetMinutes?: number;
     };
 
-    const resolvedUid = verifiedUser?.uid || (typeof uid === 'string' ? uid.trim() : '');
+    const resolvedUid = verifiedUser.uid;
     const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
     let quotaMeta: {
       freeSearchesUsed?: number;
@@ -3409,12 +3800,14 @@ export function createApiApp(): express.Express {
       nextResetAt?: string;
     } = {};
 
-    if (!consumeValidSearchToken(searchToken)) {
-      const rateKey = resolvedUid ? `uid:${resolvedUid}` : `ip:${getClientIp(req)}`;
+    if (!verifySearchTokenForUid(searchToken, resolvedUid, { consume: true, scope: 'search' })) {
       const limitCheck = consumeSearchRateLimit(
-        rateKey,
+        `uid:${resolvedUid}`,
         isPaidUser,
-        normalizeTzOffsetMinutes(tzOffsetMinutes)
+        normalizeTzOffsetMinutes(tzOffsetMinutes),
+        resolvedUid,
+        getClientIp(req),
+        readSignedQuotaCookie(req, resolvedUid)
       );
       quotaMeta = {
         freeSearchesUsed: limitCheck.freeSearchesUsed,
@@ -3673,8 +4066,12 @@ export function createApiApp(): express.Express {
 
   // Send real outreach email using user-attached Resend API key or custom webhook
   app.post('/api/outreach/email', async (req: Request, res: Response) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in with Google required.' });
+      return;
+    }
     const {
-      uid,
       provider,
       to,
       subject,
@@ -3682,7 +4079,6 @@ export function createApiApp(): express.Express {
       leadName,
       config,
     } = req.body as {
-      uid?: string;
       provider?: 'resend' | 'custom_webhook';
       to?: string;
       subject?: string;
@@ -3697,7 +4093,7 @@ export function createApiApp(): express.Express {
       };
     };
 
-    if (!getActiveSubscription(uid)) {
+    if (!getActiveSubscription(verifiedUser.uid)) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,
@@ -3726,8 +4122,8 @@ export function createApiApp(): express.Express {
         const resendPayload: Record<string, unknown> = {
           from,
           to: [to.trim()],
-          subject,
-          text: body,
+          subject: String(subject).slice(0, 200),
+          text: String(body).slice(0, 8000),
         };
         if (config?.replyTo?.trim()) {
           resendPayload.reply_to = config.replyTo.trim();
@@ -3774,13 +4170,14 @@ export function createApiApp(): express.Express {
         }
         const r = await fetch(parsedWebhook.toString(), {
           method: 'POST',
+          redirect: 'error',
           headers,
           body: JSON.stringify({
             channel: 'email',
             to: to.trim(),
             fromEmail: config?.fromEmail?.trim() || undefined,
-            subject,
-            body,
+            subject: String(subject).slice(0, 200),
+            body: String(body).slice(0, 8000),
             leadName,
           }),
         });
@@ -3808,15 +4205,18 @@ export function createApiApp(): express.Express {
 
   // Send real WhatsApp message via user-attached Meta Cloud API or custom WhatsApp webhook
   app.post('/api/outreach/whatsapp', async (req: Request, res: Response) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in with Google required.' });
+      return;
+    }
     const {
-      uid,
       provider,
       toPhone,
       message,
       leadName,
       config,
     } = req.body as {
-      uid?: string;
       provider?: 'meta_cloud' | 'custom_webhook';
       toPhone?: string;
       message?: string;
@@ -3829,7 +4229,7 @@ export function createApiApp(): express.Express {
       };
     };
 
-    if (!getActiveSubscription(uid)) {
+    if (!getActiveSubscription(verifiedUser.uid)) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,
@@ -3873,7 +4273,7 @@ export function createApiApp(): express.Express {
               messaging_product: 'whatsapp',
               to: normalizedDigits,
               type: 'text',
-              text: { body: message },
+              text: { body: String(message).slice(0, 4000) },
             }),
           }
         );
@@ -3917,11 +4317,12 @@ export function createApiApp(): express.Express {
         }
         const r = await fetch(parsedWebhook.toString(), {
           method: 'POST',
+          redirect: 'error',
           headers,
           body: JSON.stringify({
             channel: 'whatsapp',
             toPhone: normalizedDigits,
-            message,
+            message: String(message).slice(0, 4000),
             leadName,
           }),
         });

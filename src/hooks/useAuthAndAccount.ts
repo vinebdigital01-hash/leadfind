@@ -625,7 +625,10 @@ export function useAuthAndAccount() {
         searchToken: data.searchToken,
       };
     } catch {
-      return { allowed: true };
+      return {
+        allowed: false,
+        error: 'Unable to verify search quota right now. Please check your connection and try again.',
+      };
     }
   }, [user, account, searchQuota.nextResetAt]);
 
