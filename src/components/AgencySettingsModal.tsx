@@ -48,9 +48,13 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hasUnlimitedPlan) {
+    if (
+      !hasUnlimitedPlan &&
+      ((activeTab === 'email' && form.emailProvider !== 'mailto') ||
+        (activeTab === 'whatsapp' && form.whatsappProvider !== 'wa_link'))
+    ) {
       const msg =
-        'Paid plan required (₹99/week or ₹199/month) to save your Agency Profile & Outreach API integrations (Resend Email, Meta WhatsApp & Webhooks).';
+        'Paid plan required (₹99/week or ₹199/month) to connect custom Outreach API integrations (Resend Email, Meta WhatsApp & Webhooks).';
       setSaveBlockedNotice(msg);
       onRequireUpgrade(msg);
       return;

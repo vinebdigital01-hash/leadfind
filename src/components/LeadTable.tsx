@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -75,8 +75,22 @@ export const LeadTable: React.FC<LeadTableProps> = ({
 }) => {
   const allowFilterSort = canUseFilters ?? hasUnlimitedPlan;
   const showDiscovery = canShowDiscoveryFeatures ?? hasUnlimitedPlan;
+
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 10;
+  const totalPages = Math.ceil(leads.length / pageSize) || 1;
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [leads.length]);
+
+  const pagedLeads = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return leads.slice(start, start + pageSize);
+  }, [leads, currentPage, pageSize]);
+
   const allChecked =
-    leads.length > 0 && leads.every((lead) => Boolean(checkedIds[lead.id]));
+    pagedLeads.length > 0 && pagedLeads.every((lead) => Boolean(checkedIds[lead.id]));
 
   if (isLoading) {
     return (
@@ -148,7 +162,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
       {/* Mobile Card List (< md) */}
       <div className="md:hidden divide-y divide-slate-200">
-        {leads.map((lead) => {
+        {pagedLeads.map((lead) => {
           const isSelected = lead.id === selectedLeadId;
           const isChecked = Boolean(checkedIds[lead.id]);
           const tracker = notesMap[lead.id];
@@ -338,6 +352,31 @@ export const LeadTable: React.FC<LeadTableProps> = ({
             </div>
           );
         })}
+        {totalPages > 1 && (
+          <div className="px-3 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+            <span className="font-medium text-slate-700">
+              Page {currentPage} of {totalPages} ({leads.length} leads)
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={currentPage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded border border-slate-200 bg-white disabled:opacity-40 font-medium cursor-pointer"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                disabled={currentPage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="px-2.5 py-1 rounded border border-slate-200 bg-white disabled:opacity-40 font-medium cursor-pointer"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Desktop & Tablet High-Density Table (md+) */}
@@ -413,7 +452,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 text-sm">
-            {leads.map((lead) => {
+            {pagedLeads.map((lead) => {
               const isSelected = lead.id === selectedLeadId;
               const isChecked = Boolean(checkedIds[lead.id]);
               const tracker = notesMap[lead.id];
@@ -755,6 +794,53 @@ export const LeadTable: React.FC<LeadTableProps> = ({
             })}
           </tbody>
         </table>
+
+        {totalPages > 1 && (
+          <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600">
+            <div>
+              Showing <span className="font-semibold text-slate-900">{(currentPage - 1) * pageSize + 1}</span> to{' '}
+              <span className="font-semibold text-slate-900">{Math.min(currentPage * pageSize, leads.length)}</span> of{' '}
+              <span className="font-semibold text-slate-900">{leads.length}</span> results
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={currentPage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="px-3 py-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium text-slate-700 shadow-sm transition-colors cursor-pointer"
+              >
+                Previous
+              </button>
+              <div className="flex items-center gap-1">
+                {Array.from({ length: totalPages }).map((_, i) => {
+                  const pNum = i + 1;
+                  return (
+                    <button
+                      key={pNum}
+                      type="button"
+                      onClick={() => setCurrentPage(pNum)}
+                      className={`w-7 h-7 rounded-md font-medium text-xs transition-colors cursor-pointer ${
+                        currentPage === pNum
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {pNum}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={currentPage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="px-3 py-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium text-slate-700 shadow-sm transition-colors cursor-pointer"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

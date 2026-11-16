@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
-import { isQuotaError } from '../utils/leadAudit';
 
 export interface UseAutocompleteSuggestionsReturn {
   suggestions: google.maps.places.AutocompleteSuggestion[];
@@ -21,8 +20,6 @@ export function useAutocompleteSuggestions(
   const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
-    if (!placesLib) return;
-
     const trimmed = inputString.trim();
     if (!trimmed || trimmed.length < 2) {
       setSuggestions([]);
@@ -30,39 +27,54 @@ export function useAutocompleteSuggestions(
       return;
     }
 
-    const { AutocompleteSessionToken, AutocompleteSuggestion } = placesLib;
-
-    if (!sessionTokenRef.current) {
-      sessionTokenRef.current = new AutocompleteSessionToken();
-    }
-
     let cancelled = false;
     setIsLoading(true);
 
-    const timer = setTimeout(() => {
-      const request: google.maps.places.AutocompleteRequest = {
-        ...requestOptions,
-        input: trimmed,
-        sessionToken: sessionTokenRef.current ?? undefined,
-      };
+    const timer = setTimeout(async () => {
+      // 1. Try client-side Google Maps SDK if places library is available
+      if (placesLib?.AutocompleteSuggestion) {
+        try {
+          if (!sessionTokenRef.current && placesLib.AutocompleteSessionToken) {
+            sessionTokenRef.current = new placesLib.AutocompleteSessionToken();
+          }
 
-      AutocompleteSuggestion.fetchAutocompleteSuggestions(request)
-        .then((res) => {
-          if (!cancelled) {
-            setSuggestions(res.suggestions ?? []);
+          const request: google.maps.places.AutocompleteRequest = {
+            ...requestOptions,
+            input: trimmed,
+            sessionToken: sessionTokenRef.current ?? undefined,
+          };
+
+          const res = await placesLib.AutocompleteSuggestion.fetchAutocompleteSuggestions(request);
+          if (!cancelled && res.suggestions && res.suggestions.length > 0) {
+            setSuggestions(res.suggestions);
             setIsLoading(false);
+            return;
           }
-        })
-        .catch((err) => {
-          if (!cancelled) {
-            setSuggestions([]);
+        } catch {
+          // Fall through to backend proxy
+        }
+      }
+
+      // 2. High-reliability fallback: Backend Places API proxy (powered by GOOGLE_PLACES_API_KEY)
+      try {
+        const resp = await fetch(`/api/places/autocomplete?input=${encodeURIComponent(trimmed)}`);
+        if (resp.ok) {
+          const data = await resp.json();
+          if (!cancelled && Array.isArray(data.suggestions) && data.suggestions.length > 0) {
+            setSuggestions(data.suggestions as google.maps.places.AutocompleteSuggestion[]);
             setIsLoading(false);
-            if (isQuotaError(err)) {
-              window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-            }
+            return;
           }
-        });
-    }, 220);
+        }
+      } catch {
+        // Ignored
+      }
+
+      if (!cancelled) {
+        setSuggestions([]);
+        setIsLoading(false);
+      }
+    }, 200);
 
     return () => {
       cancelled = true;

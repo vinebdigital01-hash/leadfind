@@ -9,10 +9,12 @@ import {
   Lock,
   QrCode,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Smartphone,
   Sparkles,
   Trash2,
+  Users,
   X,
   XCircle,
 } from 'lucide-react';
@@ -54,6 +56,8 @@ interface PricingModalProps {
     upiId: string | null;
     upiPayeeName: string;
     pendingUtrCount?: number;
+    activePaidUsersCount?: number;
+    totalRevenueInr?: number;
     razorpayEnabled: boolean;
     razorpayKeyId: string | null;
     latestRequest: {
@@ -115,6 +119,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
 
   const [tab, setTab] = useState<'plans' | 'admin'>(initialTab);
+  const [adminViewFilter, setAdminViewFilter] = useState<'all' | 'paid' | 'pending'>('all');
   const [adminLoading, setAdminLoading] = useState(false);
   const [adminBusyKey, setAdminBusyKey] = useState<string | null>(null);
   const [rejectNoteMap, setRejectNoteMap] = useState<Record<string, string>>({});
@@ -256,14 +261,14 @@ export const PricingModal: React.FC<PricingModalProps> = ({
           <div>
             <h2 className="text-base font-bold text-slate-900">
               {tab === 'admin' && isAdmin
-                ? 'Admin UTR Verification Queue'
+                ? `Admin Console · ${adminData.subscriptions.length} Paid Users (${pendingAdminCount} Pending)`
                 : upgradeReason
                   ? 'Paid Plan Required'
                   : 'Upgrade for Full Audits, Outreach, Copies & Unlimited Exports'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               {tab === 'admin' && isAdmin
-                ? 'Private admin console · Only visible to vinebdigital01@gmail.com'
+                ? 'Manage active paid agency accounts, verify UTR payments & monitor revenue'
                 : hasUnlimitedPlan && account?.planExpiresAt
                   ? `Verified plan active until ${new Date(account.planExpiresAt).toLocaleDateString()}`
                   : `Pay via UPI to ${upiPayeeName} & submit your 12-digit UTR for admin verification`}
@@ -372,175 +377,332 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                 </div>
               )}
 
-              {/* Submitted UTR Requests */}
-              <div className="border border-slate-200 rounded-lg overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800 flex items-center justify-between">
-                  <span>Submitted UTR Requests ({adminData.requests.length})</span>
-                  {pendingAdminCount > 0 && (
-                    <span className="text-amber-700 font-semibold">
-                      {pendingAdminCount} awaiting payment check
+              {/* Executive KPI Stats Bar */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div
+                  onClick={() => setAdminViewFilter('paid')}
+                  className={`p-3 rounded-lg border cursor-pointer transition-all ${
+                    adminViewFilter === 'paid'
+                      ? 'bg-emerald-50 border-emerald-300 ring-2 ring-emerald-500/20'
+                      : 'bg-white border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="text-[11px] font-medium text-slate-500 flex items-center justify-between">
+                    <span>Active Paid Users</span>
+                    <Users className="w-3.5 h-3.5 text-emerald-600" />
+                  </div>
+                  <div className="text-xl font-bold text-slate-900 mt-1">
+                    {adminData.subscriptions.length}
+                  </div>
+                  <div className="text-[10px] text-emerald-700 font-semibold mt-0.5">
+                    ● Live Subscribers
+                  </div>
+                </div>
+
+                <div
+                  onClick={() => setAdminViewFilter('pending')}
+                  className={`p-3 rounded-lg border cursor-pointer transition-all ${
+                    adminViewFilter === 'pending'
+                      ? 'bg-amber-50 border-amber-300 ring-2 ring-amber-500/20'
+                      : 'bg-white border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="text-[11px] font-medium text-slate-500 flex items-center justify-between">
+                    <span>Pending UTRs</span>
+                    <Clock className="w-3.5 h-3.5 text-amber-600" />
+                  </div>
+                  <div className="text-xl font-bold text-slate-900 mt-1">
+                    {pendingAdminCount}
+                  </div>
+                  <div className="text-[10px] text-amber-700 font-semibold mt-0.5">
+                    Awaiting Verification
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg border bg-white border-slate-200">
+                  <div className="text-[11px] font-medium text-slate-500 flex items-center justify-between">
+                    <span>Total Revenue</span>
+                    <span className="font-bold text-emerald-600">₹</span>
+                  </div>
+                  <div className="text-xl font-bold text-slate-900 mt-1">
+                    ₹{adminData.subscriptions.reduce((acc, s) => acc + (s.amountInr || 0), 0)}
+                  </div>
+                  <div className="text-[10px] text-slate-500 font-medium mt-0.5">
+                    Total Active Plan Value
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg border bg-white border-slate-200">
+                  <div className="text-[11px] font-medium text-slate-500 flex items-center justify-between">
+                    <span>Exhausted Free</span>
+                    <RotateCcw className="w-3.5 h-3.5 text-blue-600" />
+                  </div>
+                  <div className="text-xl font-bold text-slate-900 mt-1">
+                    {adminData.exhaustedFreeCount}
+                  </div>
+                  <div className="text-[10px] text-slate-500 font-medium mt-0.5">
+                    Users at 0 limit
+                  </div>
+                </div>
+              </div>
+
+              {/* Section Filter Pills */}
+              <div className="flex items-center gap-2 border-b border-slate-200 pb-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setAdminViewFilter('all')}
+                  className={`px-3 py-1.5 font-semibold rounded-lg transition-colors cursor-pointer ${
+                    adminViewFilter === 'all'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  All ({adminData.subscriptions.length + adminData.requests.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminViewFilter('paid')}
+                  className={`px-3 py-1.5 font-semibold rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                    adminViewFilter === 'paid'
+                      ? 'bg-emerald-700 text-white'
+                      : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  Active Paid Users ({adminData.subscriptions.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminViewFilter('pending')}
+                  className={`px-3 py-1.5 font-semibold rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                    adminViewFilter === 'pending'
+                      ? 'bg-amber-700 text-white'
+                      : 'bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  Pending Approvals ({pendingAdminCount})
+                </button>
+              </div>
+
+              {/* Active Paid Users Section (shown at top when 'paid' is selected or in 'all') */}
+              {(adminViewFilter === 'paid' || adminViewFilter === 'all') && (
+                <div className="border border-slate-200 rounded-lg overflow-hidden shadow-sm">
+                  <div className="px-3.5 py-2.5 bg-emerald-50/70 border-b border-emerald-200 text-xs font-semibold text-emerald-950 flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Users className="w-4 h-4 text-emerald-700" />
+                      Active Paid Subscribers ({adminData.subscriptions.length})
                     </span>
+                    <span className="text-[11px] font-mono text-emerald-800">
+                      Total: ₹{adminData.subscriptions.reduce((acc, s) => acc + (s.amountInr || 0), 0)}
+                    </span>
+                  </div>
+                  {adminData.subscriptions.length === 0 ? (
+                    <div className="p-5 text-center text-xs text-slate-500">
+                      Zero users on active paid plans right now. Approve pending UTRs below to activate subscriptions.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {adminData.subscriptions.map((sub) => {
+                        const daysLeft = Math.max(
+                          0,
+                          Math.ceil(
+                            (new Date(sub.expiresAt).getTime() - Date.now()) / (1000 * 60 * 60 * 24)
+                          )
+                        );
+                        return (
+                          <div
+                            key={sub.uid}
+                            className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs bg-white hover:bg-slate-50/60 transition-colors"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2">
+                                <span className="font-bold text-slate-900 text-sm">
+                                  {sub.email || sub.uid}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                  ● ACTIVE ({daysLeft}d left)
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 text-blue-800 border border-blue-200">
+                                  {sub.plan === 'weekly_99' ? 'Weekly ₹99' : 'Monthly ₹199'}
+                                </span>
+                              </div>
+                              <div className="text-slate-500 text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1">
+                                <span>
+                                  Amount: <strong className="text-slate-800 font-mono">₹{sub.amountInr}</strong>
+                                </span>
+                                <span>
+                                  UTR: <strong className="font-mono text-slate-800">{sub.paymentRef}</strong>
+                                </span>
+                                <span>
+                                  Expires: <strong className="text-slate-800">{new Date(sub.expiresAt).toLocaleDateString()}</strong>
+                                </span>
+                                <span>
+                                  Via: <span className="font-mono text-slate-600">{sub.verifiedBy}</span>
+                                </span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={adminBusyKey === sub.uid}
+                              onClick={async () => {
+                                if (
+                                  !window.confirm(
+                                    `Are you sure you want to revoke the paid plan for ${sub.email || sub.uid}?`
+                                  )
+                                ) {
+                                  return;
+                                }
+                                setAdminBusyKey(sub.uid);
+                                setError(null);
+                                try {
+                                  await onRevokePaidPlan({ uid: sub.uid });
+                                  await loadAdmin();
+                                } catch (err) {
+                                  setError(
+                                    err instanceof Error ? err.message : 'Unable to remove paid user.'
+                                  );
+                                } finally {
+                                  setAdminBusyKey(null);
+                                }
+                              }}
+                              className="px-2.5 py-1.5 text-xs font-semibold bg-red-50 text-red-700 border border-red-200 rounded-md hover:bg-red-100 cursor-pointer shrink-0 disabled:opacity-50 inline-flex items-center gap-1"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Revoke Plan
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
-                {sortedAdminRequests.length === 0 ? (
-                  <div className="p-4 text-xs text-slate-500">
-                    No UTR payment requests submitted yet.
+              )}
+
+              {/* Submitted UTR Requests */}
+              {(adminViewFilter === 'pending' || adminViewFilter === 'all') && (
+                <div className="border border-slate-200 rounded-lg overflow-hidden shadow-sm">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800 flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Clock className="w-4 h-4 text-blue-600" />
+                      Submitted UTR Requests ({sortedAdminRequests.length})
+                    </span>
+                    {pendingAdminCount > 0 && (
+                      <span className="text-amber-700 font-semibold px-2 py-0.5 bg-amber-100 border border-amber-200 rounded text-[11px]">
+                        {pendingAdminCount} awaiting approval
+                      </span>
+                    )}
                   </div>
-                ) : (
-                  <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
-                    {sortedAdminRequests.map((req) => (
-                      <div key={req.utr} className="px-3.5 py-3 space-y-2 text-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-semibold text-slate-900 flex items-center gap-2">
-                              <span className="font-mono text-sm tracking-wide">
-                                {req.utr}
-                              </span>
-                              <span className="font-mono font-bold text-slate-900">
-                                ₹{req.amountInr}
-                              </span>
-                              <span
-                                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                                  req.status === 'approved'
-                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                    : req.status === 'rejected'
-                                      ? 'bg-red-50 text-red-700 border border-red-200'
-                                      : 'bg-amber-50 text-amber-800 border border-amber-200'
-                                }`}
-                              >
-                                {req.status.toUpperCase()}
-                              </span>
+                  {sortedAdminRequests.length === 0 ? (
+                    <div className="p-5 text-center text-xs text-slate-500">
+                      No UTR payment requests submitted yet.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                      {sortedAdminRequests
+                        .filter((req) => (adminViewFilter === 'pending' ? req.status === 'pending' : true))
+                        .map((req) => (
+                          <div key={req.utr} className="px-3.5 py-3 space-y-2 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="font-semibold text-slate-900 flex items-center gap-2">
+                                  <span className="font-mono text-sm tracking-wide">
+                                    {req.utr}
+                                  </span>
+                                  <span className="font-mono font-bold text-slate-900">
+                                    ₹{req.amountInr}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                      req.status === 'approved'
+                                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                        : req.status === 'rejected'
+                                          ? 'bg-red-50 text-red-700 border border-red-200'
+                                          : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                    }`}
+                                  >
+                                    {req.status.toUpperCase()}
+                                  </span>
+                                </div>
+                                <div className="text-slate-500 text-[11px] truncate mt-0.5">
+                                  {req.email || req.uid} ·{' '}
+                                  {req.plan === 'weekly_99' ? '1 Week Plan' : '1 Month Plan'} ·{' '}
+                                  {new Date(req.submittedAt).toLocaleString()}
+                                </div>
+                              </div>
+
+                              {req.status === 'pending' && (
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={adminBusyKey === req.utr}
+                                    onClick={async () => {
+                                      setAdminBusyKey(req.utr);
+                                      setError(null);
+                                      try {
+                                        await onApproveUtr(req.utr);
+                                        await loadAdmin();
+                                      } catch (err) {
+                                        setError(
+                                          err instanceof Error ? err.message : 'Unable to approve UTR.'
+                                        );
+                                      } finally {
+                                        setAdminBusyKey(null);
+                                      }
+                                    }}
+                                    className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-md hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
+                                  >
+                                    Approve Payment
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={adminBusyKey === req.utr}
+                                    onClick={async () => {
+                                      setAdminBusyKey(req.utr);
+                                      setError(null);
+                                      try {
+                                        await onRejectUtr(
+                                          req.utr,
+                                          rejectNoteMap[req.utr]?.trim() ||
+                                            'Payment UTR not found in VINEBDIGITAL UPI statement.'
+                                        );
+                                        await loadAdmin();
+                                      } catch (err) {
+                                        setError(
+                                          err instanceof Error ? err.message : 'Unable to reject UTR.'
+                                        );
+                                      } finally {
+                                        setAdminBusyKey(null);
+                                      }
+                                    }}
+                                    className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-700 rounded-md hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                                  >
+                                    Reject
+                                  </button>
+                                </div>
+                              )}
                             </div>
-                            <div className="text-slate-500 text-[11px] truncate mt-0.5">
-                              {req.email || req.uid} ·{' '}
-                              {req.plan === 'weekly_99' ? '1 Week Plan' : '1 Month Plan'} ·{' '}
-                              {new Date(req.submittedAt).toLocaleString()}
-                            </div>
+
+                            {req.status === 'pending' && (
+                              <input
+                                type="text"
+                                value={rejectNoteMap[req.utr] ?? ''}
+                                onChange={(e) =>
+                                  setRejectNoteMap((prev) => ({
+                                    ...prev,
+                                    [req.utr]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Optional rejection reason if payment didn't arrive..."
+                                className="w-full h-7 px-2.5 text-[11px] bg-slate-50 border border-slate-200 rounded text-slate-700 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
+                              />
+                            )}
                           </div>
-
-                          {req.status === 'pending' && (
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                disabled={adminBusyKey === req.utr}
-                                onClick={async () => {
-                                  setAdminBusyKey(req.utr);
-                                  setError(null);
-                                  try {
-                                    await onApproveUtr(req.utr);
-                                    await loadAdmin();
-                                  } catch (err) {
-                                    setError(
-                                      err instanceof Error ? err.message : 'Unable to approve UTR.'
-                                    );
-                                  } finally {
-                                    setAdminBusyKey(null);
-                                  }
-                                }}
-                                className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-md hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
-                              >
-                                Approve Payment
-                              </button>
-                              <button
-                                type="button"
-                                disabled={adminBusyKey === req.utr}
-                                onClick={async () => {
-                                  setAdminBusyKey(req.utr);
-                                  setError(null);
-                                  try {
-                                    await onRejectUtr(
-                                      req.utr,
-                                      rejectNoteMap[req.utr]?.trim() ||
-                                        'Payment UTR not found in VINEBDIGITAL UPI statement.'
-                                    );
-                                    await loadAdmin();
-                                  } catch (err) {
-                                    setError(
-                                      err instanceof Error ? err.message : 'Unable to reject UTR.'
-                                    );
-                                  } finally {
-                                    setAdminBusyKey(null);
-                                  }
-                                }}
-                                className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-700 rounded-md hover:bg-slate-50 cursor-pointer disabled:opacity-50"
-                              >
-                                Reject
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        {req.status === 'pending' && (
-                          <input
-                            type="text"
-                            value={rejectNoteMap[req.utr] ?? ''}
-                            onChange={(e) =>
-                              setRejectNoteMap((prev) => ({
-                                ...prev,
-                                [req.utr]: e.target.value,
-                              }))
-                            }
-                            placeholder="Optional rejection reason if payment didn't arrive..."
-                            className="w-full h-7 px-2.5 text-[11px] bg-slate-50 border border-slate-200 rounded text-slate-700 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
-                          />
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Active Paid Users */}
-              <div className="border border-slate-200 rounded-lg overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800">
-                  Active Paid Users ({adminData.subscriptions.length})
+                        ))}
+                    </div>
+                  )}
                 </div>
-                {adminData.subscriptions.length === 0 ? (
-                  <div className="p-4 text-xs text-slate-500">
-                    Zero users on paid plans right now.
-                  </div>
-                ) : (
-                  <div className="divide-y divide-slate-100">
-                    {adminData.subscriptions.map((sub) => (
-                      <div
-                        key={sub.uid}
-                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-semibold text-slate-900 truncate">
-                            {sub.email || sub.uid}
-                          </div>
-                          <div className="text-slate-500 font-mono text-[11px]">
-                            ₹{sub.amountInr} ({sub.plan}) · UTR: {sub.paymentRef} · Expires{' '}
-                            {new Date(sub.expiresAt).toLocaleDateString()}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={adminBusyKey === sub.uid}
-                          onClick={async () => {
-                            setAdminBusyKey(sub.uid);
-                            setError(null);
-                            try {
-                              await onRevokePaidPlan({ uid: sub.uid });
-                              await loadAdmin();
-                            } catch (err) {
-                              setError(
-                                err instanceof Error ? err.message : 'Unable to remove paid user.'
-                              );
-                            } finally {
-                              setAdminBusyKey(null);
-                            }
-                          }}
-                          className="px-2.5 py-1 text-xs font-medium bg-red-50 text-red-700 border border-red-200 rounded hover:bg-red-100 cursor-pointer shrink-0"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              )}
             </div>
           ) : (
             <form onSubmit={(e) => void handleSubmitUtr(e)} className="space-y-5">
@@ -834,20 +996,31 @@ export const PricingModal: React.FC<PricingModalProps> = ({
           )}
         </div>
 
-        {isAdmin && tab === 'plans' && (
+        {isAdmin && (
           <div className="px-6 py-2.5 bg-blue-50/70 border-t border-blue-200 flex items-center justify-between gap-2 text-xs shrink-0">
             <span className="text-blue-900 inline-flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-blue-600" />
               Admin signed in (<span className="font-mono">vinebdigital01@gmail.com</span>)
             </span>
-            <button
-              type="button"
-              onClick={() => setTab('admin')}
-              className="font-semibold text-blue-700 hover:underline cursor-pointer"
-            >
-              Open UTR Approval Queue
-              {pendingAdminCount > 0 ? ` (${pendingAdminCount} pending)` : ''}
-            </button>
+            <div className="flex items-center gap-2">
+              {tab === 'admin' ? (
+                <button
+                  type="button"
+                  onClick={() => setTab('plans')}
+                  className="font-semibold text-slate-700 hover:text-slate-900 hover:underline cursor-pointer"
+                >
+                  View Public Plans
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setTab('admin')}
+                  className="font-semibold text-blue-700 hover:underline cursor-pointer"
+                >
+                  Open Admin Console ({adminData.subscriptions.length} Paid · {pendingAdminCount} Pending)
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

@@ -509,9 +509,9 @@ export const HomePage: React.FC<HomePageProps> = ({
               >
                 <form
                   onSubmit={handleHeroSearchSubmit}
-                  className="bg-slate-900/90 backdrop-blur-md border border-white/15 rounded-2xl p-2 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shadow-[0_20px_60px_-15px_rgba(37,99,235,0.45)]"
+                  className="bg-slate-900/90 backdrop-blur-md border border-white/15 rounded-2xl p-3.5 sm:p-2.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-3 sm:gap-2 shadow-[0_20px_60px_-15px_rgba(37,99,235,0.45)]"
                 >
-                  <div className="flex-1 flex items-center gap-2.5 px-3.5 h-11 bg-slate-950/80 rounded-xl border border-white/10 focus-within:border-blue-400 transition-colors">
+                  <div className="flex-1 flex items-center gap-3 sm:gap-2.5 px-4 sm:px-3.5 h-12 sm:h-11 bg-slate-950/90 sm:bg-slate-950/80 rounded-xl border border-white/10 focus-within:border-blue-400 focus-within:ring-2 focus-within:ring-blue-500/20 transition-all">
                     <Search className="w-4 h-4 text-slate-400 shrink-0" />
                     <input
                       type="text"
@@ -519,10 +519,10 @@ export const HomePage: React.FC<HomePageProps> = ({
                       onChange={(e) => setHeroNiche(e.target.value)}
                       aria-label="Target business category"
                       placeholder="Niche (e.g. dental clinic, salon, roofer)"
-                      className="w-full bg-transparent text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                      className="w-full bg-transparent text-base sm:text-sm text-white placeholder:text-slate-400 sm:placeholder:text-slate-500 focus:outline-none"
                     />
                   </div>
-                  <div className="flex-1 flex items-center gap-2.5 px-3.5 h-11 bg-slate-950/80 rounded-xl border border-white/10 focus-within:border-blue-400 transition-colors">
+                  <div className="flex-1 flex items-center gap-3 sm:gap-2.5 px-4 sm:px-3.5 h-12 sm:h-11 bg-slate-950/90 sm:bg-slate-950/80 rounded-xl border border-white/10 focus-within:border-blue-400 focus-within:ring-2 focus-within:ring-blue-500/20 transition-all">
                     <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
                     <input
                       type="text"
@@ -530,21 +530,21 @@ export const HomePage: React.FC<HomePageProps> = ({
                       onChange={(e) => setHeroCity(e.target.value)}
                       aria-label="Target city or area"
                       placeholder="City (e.g. Austin, TX or Mumbai)"
-                      className="w-full bg-transparent text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                      className="w-full bg-transparent text-base sm:text-sm text-white placeholder:text-slate-400 sm:placeholder:text-slate-500 focus:outline-none"
                     />
                   </div>
                   <motion.button
                     type="submit"
                     whileHover={{ scale: 1.02 }}
                     whileTap={{ scale: 0.98 }}
-                    className="h-11 px-6 text-sm font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-xl transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="h-12 sm:h-11 px-6 text-base sm:text-sm font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-xl transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer shadow-lg shadow-blue-600/30 mt-0.5 sm:mt-0"
                   >
                     <span>{isSignedIn ? 'Run Free Scan' : 'Scan City Free'}</span>
                     <ArrowRight className="w-4 h-4" />
                   </motion.button>
                 </form>
 
-                <div className="mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs text-slate-400">
+                <div className="mt-4 sm:mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 sm:gap-y-1.5 text-xs text-slate-400 px-2">
                   <span>Try live examples:</span>
                   <button
                     type="button"

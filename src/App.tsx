@@ -28,9 +28,11 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { AgencyOnboardingModal } from './components/AgencyOnboardingModal';
 import { AgencySettingsModal } from './components/AgencySettingsModal';
 import { AuthModal } from './components/AuthModal';
 import { ConversionReportView } from './components/ConversionReportView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomePage } from './components/HomePage';
 import { LeadDetailDrawer } from './components/LeadDetailDrawer';
 import { LeadMapPanel } from './components/LeadMapPanel';
@@ -176,6 +178,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
   const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
   const [drawerLeadId, setDrawerLeadId] = useState<string | null>(null);
+  const [agencyOnboardingOpen, setAgencyOnboardingOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<
     'identity' | 'email' | 'whatsapp'
@@ -289,8 +292,6 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       centerBias?: google.maps.LatLngLiteral;
       filtersOverride?: SearchFiltersState;
     }) => {
-      if (!placesLib) return;
-
       if (!user) {
         pendingSearchRef.current = options;
         const label = options.locationLabel?.trim()
@@ -393,7 +394,64 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               }
             : mapCenter;
 
-        const googlePromise = placesLib.Place.searchByText(request);
+        const googlePromise = (async () => {
+          try {
+            const proxyBody: Record<string, unknown> = {
+              textQuery: fullQuery,
+              maxResultCount: 10,
+            };
+            if (options.includedType) {
+              proxyBody.includedType = options.includedType;
+            }
+            if (activeSearch.minRating !== null) {
+              proxyBody.minRating = activeSearch.minRating;
+            }
+            if (activeSearch.openNow) {
+              proxyBody.openNow = true;
+            }
+            if (options.bounds) {
+              proxyBody.locationRestriction = {
+                rectangle: {
+                  low: { latitude: options.bounds.south, longitude: options.bounds.west },
+                  high: { latitude: options.bounds.north, longitude: options.bounds.east },
+                },
+              };
+            } else if (options.centerBias) {
+              proxyBody.locationBias = {
+                circle: {
+                  center: { latitude: options.centerBias.lat, longitude: options.centerBias.lng },
+                  radius: activeSearch.radiusMeters || 10000,
+                },
+              };
+            } else if (mapCenter) {
+              proxyBody.locationBias = {
+                circle: {
+                  center: { latitude: mapCenter.lat, longitude: mapCenter.lng },
+                  radius: activeSearch.radiusMeters || 10000,
+                },
+              };
+            }
+
+            const res = await fetch('/api/places/search-text', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(proxyBody),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (Array.isArray(data.places) && data.places.length > 0) {
+                return { places: data.places };
+              }
+            }
+          } catch (proxyErr) {
+            console.warn('Backend places proxy error, trying client SDK fallback:', proxyErr);
+          }
+
+          if (placesLib?.Place?.searchByText) {
+            return await placesLib.Place.searchByText(request);
+          }
+          return { places: [] };
+        })();
         const multiPromise = activeSearch.includeMultiSearchEngines
           ? searchMultiEngineBusinesses({
               uid: user?.uid,
@@ -426,7 +484,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         const multiLeads =
           multiSettled.status === 'fulfilled' ? multiSettled.value : [];
 
-        const combinedLeads = mergeMultiEngineLeads(audited, multiLeads);
+        const combinedLeads = mergeMultiEngineLeads(audited, multiLeads).slice(0, 10);
 
         if (combinedLeads.length === 0) {
           setHotLeadBanner(null);
@@ -1447,11 +1505,26 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
   const openLeadDrawer = (lead: BusinessLead) => {
     setSelectedLeadId(lead.id);
     setDrawerLeadId(lead.id);
+    try {
+      if (!localStorage.getItem('leadfind_agency_onboarded')) {
+        setAgencyOnboardingOpen(true);
+      }
+    } catch {}
   };
 
   const navigateWorkspaceView = (view: WorkspaceView) => {
     setActiveView(view);
   };
+
+  useEffect(() => {
+    if (!showHomePage) {
+      try {
+        if (!localStorage.getItem('leadfind_agency_onboarded')) {
+          setAgencyOnboardingOpen(true);
+        }
+      } catch {}
+    }
+  }, [showHomePage]);
 
   useEffect(() => {
     if (user && enterWorkspaceOnAuthRef.current) {
@@ -2139,43 +2212,43 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                   setUpgradeReason(null);
                   setPricingModalOpen(true);
                 }}
-                title="Admin UTR Verification Queue (only visible to vinebdigital01@gmail.com)"
-                className="px-2 sm:px-3 py-1.5 text-xs font-semibold rounded-lg border border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100 transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
+                title="Admin Console & Verification (only visible to vinebdigital01@gmail.com)"
+                className="px-2.5 sm:px-3 py-1.5 text-xs font-semibold rounded-lg border border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100 transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
               >
                 <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                <span className="hidden sm:inline">Verify UTRs (Admin)</span>
+                <span className="hidden sm:inline">Admin Console</span>
                 <span className="sm:hidden">Admin</span>
+                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-800 rounded border border-emerald-200">
+                  {paymentInfo.activePaidUsersCount ?? 0} Paid
+                </span>
                 {(paymentInfo.pendingUtrCount ?? 0) > 0 && (
                   <span className="px-1.5 py-0.5 text-[10px] font-bold bg-amber-200 text-amber-950 rounded">
-                    {paymentInfo.pendingUtrCount}
+                    {paymentInfo.pendingUtrCount} Pending
                   </span>
                 )}
               </button>
             )}
 
-            {user ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setPricingInitialTab('plans');
-                  setUpgradeReason(null);
-                  setPricingModalOpen(true);
-                }}
-                className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
-                  hasUnlimitedPlan
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
-                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                <span className="font-mono tabular-nums hidden sm:inline">
-                  {hasUnlimitedPlan ? 'Pro Active' : 'Upgrade Plan'}
-                </span>
-                <span className="font-mono tabular-nums sm:hidden">
-                  {hasUnlimitedPlan ? 'Pro' : 'Upgrade'}
-                </span>
-              </button>
-            ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setPricingInitialTab('plans');
+                setUpgradeReason(null);
+                setPricingModalOpen(true);
+              }}
+              className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+                hasUnlimitedPlan
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+              <span className="font-medium hidden sm:inline">
+                {hasUnlimitedPlan ? 'Pro Active' : 'Plans & Pricing'}
+              </span>
+              <span className="sm:hidden">{hasUnlimitedPlan ? 'Pro' : 'Plans'}</span>
+            </button>
+            {!user && (
               <button
                 type="button"
                 onClick={() => setAuthModalOpen(true)}
@@ -2279,7 +2352,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                 searchFilters={searchFilters}
                 auditFilters={auditFilters}
                 isScanning={isScanning}
-                placesReady={Boolean(placesLib)}
+                placesReady={true}
                 totalLeadsCount={activeSourceLeads.length}
                 filteredLeadsCount={filteredLeads.length}
                 sortField={sortField}
@@ -2594,21 +2667,23 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                 >
                   {hasApiKey ? (
                     <div className="xl:sticky xl:top-20 xl:h-[calc(100vh-11rem)] min-h-[520px]">
-                      <LeadMapPanel
-                        leads={filteredLeads}
-                        selectedLeadId={selectedLeadId}
-                        notesMap={notesMap}
-                        onSelectLead={(lead) => setSelectedLeadId(lead.id)}
-                        onClearSelection={() => setSelectedLeadId(null)}
-                        onOpenDrawer={openLeadDrawer}
-                        center={mapCenter}
-                        zoom={mapZoom}
-                        fitBoundsTrigger={fitBoundsTrigger}
-                        onScanBounds={handleScanBounds}
-                        isScanning={isScanning}
-                        hasUnlimitedPlan={hasUnlimitedPlan}
-                        canShowDiscoveryFeatures={hasDiscoveryAccess}
-                      />
+                      <ErrorBoundary>
+                        <LeadMapPanel
+                          leads={filteredLeads}
+                          selectedLeadId={selectedLeadId}
+                          notesMap={notesMap}
+                          onSelectLead={(lead) => setSelectedLeadId(lead.id)}
+                          onClearSelection={() => setSelectedLeadId(null)}
+                          onOpenDrawer={openLeadDrawer}
+                          center={mapCenter}
+                          zoom={mapZoom}
+                          fitBoundsTrigger={fitBoundsTrigger}
+                          onScanBounds={handleScanBounds}
+                          isScanning={isScanning}
+                          hasUnlimitedPlan={hasUnlimitedPlan}
+                          canShowDiscoveryFeatures={hasDiscoveryAccess}
+                        />
+                      </ErrorBoundary>
                     </div>
                   ) : (
                     <div className="h-[380px] sm:h-[520px] bg-white border border-slate-200 rounded-xl flex items-center justify-center p-6 text-sm text-slate-500">
@@ -2669,6 +2744,16 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         onScanLeadSocials={handleScanLeadSocials}
       />
 
+      {/* First-time Agency & Sender Profile Onboarding Modal */}
+      <AgencyOnboardingModal
+        isOpen={agencyOnboardingOpen}
+        currentProfile={agencyProfile}
+        onSave={(updated) => {
+          void saveAgencySettings(updated);
+        }}
+        onClose={() => setAgencyOnboardingOpen(false)}
+      />
+
       {/* Agency Offer & Outreach APIs Modal */}
       <AgencySettingsModal
         isOpen={settingsModalOpen}
@@ -2677,13 +2762,6 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         hasUnlimitedPlan={hasUnlimitedPlan}
         onRequireUpgrade={requirePaidPlan}
         onSave={(next) => {
-          if (
-            !requirePaidPlan(
-              'Saving Agency Profile & Outreach API integrations requires a paid plan (₹99/week or ₹199/month).'
-            )
-          ) {
-            return;
-          }
           void saveAgencySettings(next);
         }}
         onClose={() => setSettingsModalOpen(false)}

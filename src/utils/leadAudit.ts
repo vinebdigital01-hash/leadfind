@@ -106,8 +106,8 @@ export const DEFAULT_AUDIT_FILTERS: AuditFiltersState = {
 };
 
 export const DEFAULT_AGENCY_PROFILE: AgencyProfile = {
-  agencyName: 'Northstar Digital Studio',
-  senderName: 'Alex Rivera',
+  agencyName: 'Vine B Digital',
+  senderName: 'Vineet',
   offerSummary: 'high-converting websites, Google Business Profile SEO & social media growth',
   portfolioUrl: '',
   emailProvider: 'mailto',
@@ -123,15 +123,28 @@ export const DEFAULT_AGENCY_PROFILE: AgencyProfile = {
   whatsappWebhookToken: '',
 };
 
-export function auditPlaceToLead(place: google.maps.places.Place): BusinessLead | null {
-  if (!place.id) {
+export function auditPlaceToLead(place: any): BusinessLead | null {
+  if (!place || !place.id) {
     return null;
   }
 
-  const lat = place.location ? place.location.lat() : null;
-  const lng = place.location ? place.location.lng() : null;
+  let lat: number | null = null;
+  let lng: number | null = null;
+  if (place.location) {
+    if (typeof place.location.lat === 'function') {
+      lat = place.location.lat();
+      lng = place.location.lng();
+    } else if (typeof place.location.latitude === 'number') {
+      lat = place.location.latitude;
+      lng = place.location.longitude;
+    } else if (typeof place.location.lat === 'number') {
+      lat = place.location.lat;
+      lng = place.location.lng;
+    }
+  }
+
   const isServiceAreaOnly = lat === null || lng === null;
-  const websiteUri = place.websiteURI || null;
+  const websiteUri = place.websiteURI || place.websiteUri || null;
   const nationalPhone = place.nationalPhoneNumber || null;
   const internationalPhone = place.internationalPhoneNumber || null;
   const rating = typeof place.rating === 'number' ? place.rating : null;
@@ -152,14 +165,20 @@ export function auditPlaceToLead(place: google.maps.places.Place): BusinessLead 
   if (photos.length > 0) {
     for (const p of photos.slice(0, 5)) {
       try {
-        const uri = p.getURI({ maxWidth: 640, maxHeight: 420 });
-        if (uri) photoUris.push(uri);
+        if (typeof p.getURI === 'function') {
+          const uri = p.getURI({ maxWidth: 640, maxHeight: 420 });
+          if (uri) photoUris.push(uri);
+        } else if (p.name) {
+          const uri = `/api/places/photo?name=${encodeURIComponent(p.name)}&maxWidthPx=640`;
+          photoUris.push(uri);
+        }
       } catch {
         // Ignore individual photo URI failure
       }
     }
     previewPhotoUri = photoUris[0] ?? null;
-    previewPhotoAttributions = (photos[0].authorAttributions ?? []).map((attr) => ({
+    const authorAttributions = photos[0]?.authorAttributions ?? [];
+    previewPhotoAttributions = authorAttributions.map((attr: any) => ({
       displayName: attr.displayName || 'Google Maps Contributor',
       uri: attr.uri || null,
     }));
@@ -278,9 +297,14 @@ export function auditPlaceToLead(place: google.maps.places.Place): BusinessLead 
 
   return {
     id: place.id,
-    name: place.displayName || 'Unnamed Business',
+    name:
+      typeof place.displayName === 'string'
+        ? place.displayName
+        : place.displayName?.text || place.name || 'Unnamed Business',
     category:
-      place.primaryTypeDisplayName ||
+      (typeof place.primaryTypeDisplayName === 'string'
+        ? place.primaryTypeDisplayName
+        : place.primaryTypeDisplayName?.text) ||
       formatPrimaryType(place.primaryType) ||
       'Local Business',
     formattedAddress:
@@ -305,7 +329,7 @@ export function auditPlaceToLead(place: google.maps.places.Place): BusinessLead 
     previewPhotoUri,
     photoUris,
     previewPhotoAttributions,
-    googleMapsUri: place.googleMapsURI || null,
+    googleMapsUri: place.googleMapsURI || place.googleMapsUri || null,
     placeAttributions,
     gaps,
     hasWebsite,

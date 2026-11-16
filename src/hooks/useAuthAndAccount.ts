@@ -36,6 +36,40 @@ function toSafeDocId(rawId: string): string {
   return rawId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
 }
 
+function formatAuthError(err: unknown): string | null {
+  if (!err) return null;
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = (err as { code?: string })?.code || '';
+
+  // User intentionally closed or cancelled the popup — not a bug/error, ignore silently
+  if (
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request' ||
+    msg.includes('popup-closed-by-user') ||
+    msg.includes('cancelled-popup-request')
+  ) {
+    return null;
+  }
+
+  // Browser blocked popup window
+  if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+    return 'The sign-in popup was blocked by your browser. Please allow popups for this site and try again.';
+  }
+
+  // Network connection failure
+  if (code === 'auth/network-request-failed' || msg.includes('network-request-failed')) {
+    return 'Network connection issue. Please check your internet connection and try again.';
+  }
+
+  // Clean raw "Firebase: Error (auth/...)" strings into readable text
+  const cleaned = msg
+    .replace(/^Firebase:\s*Error\s*\(([^)]+)\)\.?/i, '$1')
+    .replace(/^auth\//i, '')
+    .replace(/-/g, ' ');
+
+  return cleaned || 'Unable to complete sign-in. Please try again.';
+}
+
 export function useAuthAndAccount() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -43,9 +77,18 @@ export function useAuthAndAccount() {
   const [account, setAccount] = useState<UserAccountState | null>(null);
   const [accountLoading, setAccountLoading] = useState(false);
 
-  const [agencyProfile, setAgencyProfile] = useState<AgencyProfile>(
-    DEFAULT_AGENCY_PROFILE
-  );
+  const [agencyProfile, setAgencyProfile] = useState<AgencyProfile>(() => {
+    try {
+      const raw = localStorage.getItem('leadfind_agency_profile');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return { ...DEFAULT_AGENCY_PROFILE, ...parsed };
+        }
+      }
+    } catch {}
+    return DEFAULT_AGENCY_PROFILE;
+  });
   const [savedLeadsMap, setSavedLeadsMap] = useState<
     Record<string, BusinessLead>
   >({});
@@ -59,6 +102,8 @@ export function useAuthAndAccount() {
     lastPaymentRef: string | null;
     isAdmin: boolean;
     pendingUtrCount: number;
+    activePaidUsersCount: number;
+    totalRevenueInr: number;
     razorpayEnabled: boolean;
     razorpayKeyId: string | null;
     upiId: string | null;
@@ -80,6 +125,8 @@ export function useAuthAndAccount() {
     lastPaymentRef: null,
     isAdmin: false,
     pendingUtrCount: 0,
+    activePaidUsersCount: 0,
+    totalRevenueInr: 0,
     razorpayEnabled: false,
     razorpayKeyId: null,
     upiId: 's5305704393562990@slc',
@@ -115,6 +162,8 @@ export function useAuthAndAccount() {
           lastPaymentRef: null,
           isAdmin: false,
           pendingUtrCount: 0,
+          activePaidUsersCount: 0,
+          totalRevenueInr: 0,
           razorpayEnabled: false,
           razorpayKeyId: null,
           upiId: 's5305704393562990@slc',
@@ -350,6 +399,8 @@ export function useAuthAndAccount() {
         nextResetAt?: string | null;
         isAdmin?: boolean;
         pendingUtrCount?: number;
+        activePaidUsersCount?: number;
+        totalRevenueInr?: number;
         razorpayEnabled?: boolean;
         razorpayKeyId?: string | null;
         upiId?: string | null;
@@ -373,6 +424,8 @@ export function useAuthAndAccount() {
         lastPaymentRef: data.lastPaymentRef ?? null,
         isAdmin: Boolean(data.isAdmin),
         pendingUtrCount: typeof data.pendingUtrCount === 'number' ? data.pendingUtrCount : 0,
+        activePaidUsersCount: typeof data.activePaidUsersCount === 'number' ? data.activePaidUsersCount : 0,
+        totalRevenueInr: typeof data.totalRevenueInr === 'number' ? data.totalRevenueInr : 0,
         razorpayEnabled: Boolean(data.razorpayEnabled),
         razorpayKeyId: data.razorpayKeyId ?? null,
         upiId: data.upiId ?? 's5305704393562990@slc',
@@ -451,9 +504,10 @@ export function useAuthAndAccount() {
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Unable to sign in with Google.'
-      );
+      const friendlyMessage = formatAuthError(err);
+      if (friendlyMessage) {
+        setAuthError(friendlyMessage);
+      }
     }
   }, []);
 
@@ -741,6 +795,9 @@ export function useAuthAndAccount() {
   const saveAgencySettings = useCallback(
     async (next: AgencyProfile) => {
       setAgencyProfile(next);
+      try {
+        localStorage.setItem('leadfind_agency_profile', JSON.stringify(next));
+      } catch {}
       if (!user) return;
       const settingsPath = `users/${user.uid}/settings/agency`;
       try {
@@ -890,6 +947,8 @@ export function useAuthAndAccount() {
       upiId: serverPlanState.upiId,
       upiPayeeName: serverPlanState.upiPayeeName,
       pendingUtrCount: serverPlanState.pendingUtrCount,
+      activePaidUsersCount: serverPlanState.activePaidUsersCount,
+      totalRevenueInr: serverPlanState.totalRevenueInr,
       razorpayEnabled: serverPlanState.razorpayEnabled,
       razorpayKeyId: serverPlanState.razorpayKeyId,
       latestRequest: serverPlanState.latestRequest,

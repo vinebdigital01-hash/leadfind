@@ -4,7 +4,6 @@ import {
   InfoWindow,
   Map as GoogleMap,
   MapCameraChangedEvent,
-  Pin,
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
@@ -228,14 +227,30 @@ const LeadMarkerItem: React.FC<MarkerItemProps> = ({
       zIndex={isSelected ? 50 : hasUnlimitedPlan && score > 80 ? 25 : 10}
       onClick={handleClick}
     >
-      <Pin
-        background={pinPalette.background}
-        borderColor={isSelected ? '#0F172A' : pinPalette.borderColor}
-        glyphColor={pinPalette.glyphColor}
-        scale={isSelected ? 1.25 : 1}
+      <div
+        className={`relative flex items-center justify-center rounded-full shadow-md transition-transform cursor-pointer ${
+          isSelected ? 'scale-125 ring-2 ring-slate-900 shadow-xl' : 'hover:scale-110'
+        }`}
+        style={{
+          backgroundColor: pinPalette.background,
+          borderColor: isSelected ? '#0F172A' : pinPalette.borderColor,
+          borderWidth: '2.5px',
+          borderStyle: 'solid',
+          width: '32px',
+          height: '32px',
+          color: '#FFFFFF',
+        }}
       >
         {renderStatusGlyph(hasUnlimitedPlan ? status : 'new')}
-      </Pin>
+        <div
+          className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-0 h-0"
+          style={{
+            borderLeft: '4px solid transparent',
+            borderRight: '4px solid transparent',
+            borderTop: `5px solid ${isSelected ? '#0F172A' : pinPalette.background}`,
+          }}
+        />
+      </div>
     </AdvancedMarker>
   );
 };
@@ -260,6 +275,19 @@ const ClusteredLeadMarkers: React.FC<{
   const map = useMap();
   const markerLib = useMapsLibrary('marker');
   const [markers, setMarkers] = useState<Record<string, Marker>>({});
+
+  useEffect(() => {
+    if (markerLib?.AdvancedMarkerElement) {
+      try {
+        void (markerLib.AdvancedMarkerElement as any).observedAttributes;
+      } catch {}
+    }
+    if (markerLib?.PinElement) {
+      try {
+        void (markerLib.PinElement as any).observedAttributes;
+      } catch {}
+    }
+  }, [markerLib]);
 
   const selectedLead = useMemo(
     () => (selectedLeadId ? leads.find((l) => l.id === selectedLeadId) ?? null : null),

@@ -1874,9 +1874,14 @@ async function createServer() {
       razorpayKeyId && process.env.RAZORPAY_KEY_SECRET?.trim()
     );
     const adminUser = Boolean(verifiedUser && isAdminEmail(verifiedUser.email));
+    const allActiveSubs = adminUser
+      ? Object.values(readSubscriptions()).filter((s) => getActiveSubscription(s.uid) !== null)
+      : [];
     const pendingUtrCount = adminUser
       ? Object.values(readPaymentRequests()).filter((r) => r.status === 'pending').length
       : 0;
+    const activePaidCount = allActiveSubs.length;
+    const totalRevenueInr = allActiveSubs.reduce((acc, s) => acc + (s.amountInr || 0), 0);
 
     res.json({
       ok: true,
@@ -1893,6 +1898,8 @@ async function createServer() {
       nextResetAt: quota.nextResetAt,
       isAdmin: adminUser,
       pendingUtrCount,
+      activePaidUsersCount: activePaidCount,
+      totalRevenueInr,
       razorpayEnabled,
       razorpayKeyId: razorpayEnabled ? razorpayKeyId : null,
       upiId: process.env.UPI_ID?.trim() || 's5305704393562990@slc',
@@ -2152,7 +2159,15 @@ async function createServer() {
       if (raw.nextResetAtMs <= now) return false;
       return typeof raw.dailyCount === 'number' && raw.dailyCount >= FREE_DAILY_SEARCH_LIMIT;
     }).length;
-    res.json({ ok: true, requests, subscriptions, exhaustedFreeCount });
+    const totalRevenueInr = subscriptions.reduce((acc, s) => acc + (s.amountInr || 0), 0);
+    res.json({
+      ok: true,
+      requests,
+      subscriptions,
+      exhaustedFreeCount,
+      activePaidUsersCount: subscriptions.length,
+      totalRevenueInr,
+    });
   });
 
   // Admin: Reset free search limits immediately for exhausted users (or all users)
@@ -2768,6 +2783,112 @@ async function createServer() {
       socials,
       searchSources: Array.from(sourcesMap.values()).slice(0, 10),
     });
+  });
+
+  // Places API (New) Proxy Endpoints (powered by GOOGLE_PLACES_API_KEY)
+  const PLACES_API_KEY =
+    process.env.GOOGLE_PLACES_API_KEY ||
+    process.env.VITE_GOOGLE_MAPS_API_KEY ||
+    '';
+
+  app.get('/api/places/autocomplete', async (req: Request, res: Response) => {
+    try {
+      const input = String(req.query.input || '').trim();
+      if (!input || input.length < 2) {
+        res.json({ suggestions: [] });
+        return;
+      }
+      const response = await fetch('https://places.googleapis.com/v1/places:autocomplete', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': PLACES_API_KEY,
+        },
+        body: JSON.stringify({ input }),
+      });
+      const data = await response.json();
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  app.get('/api/places/photo', async (req: Request, res: Response) => {
+    try {
+      const name = String(req.query.name || '');
+      if (!name) {
+        res.status(400).send('Missing name');
+        return;
+      }
+      const maxWidthPx = Number(req.query.maxWidthPx) || 640;
+      const url = `https://places.googleapis.com/v1/${name}/media?maxWidthPx=${maxWidthPx}&key=${PLACES_API_KEY}`;
+      const photoResp = await fetch(url);
+      if (!photoResp.ok) {
+        res.status(photoResp.status).send('Photo fetch failed');
+        return;
+      }
+      const contentType = photoResp.headers.get('content-type') || 'image/jpeg';
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      const buffer = Buffer.from(await photoResp.arrayBuffer());
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).send(String(err));
+    }
+  });
+
+  app.get('/api/places/details', async (req: Request, res: Response) => {
+    try {
+      const placeId = String(req.query.placeId || '').trim();
+      if (!placeId) {
+        res.status(400).json({ error: 'placeId is required' });
+        return;
+      }
+      const response = await fetch(
+        `https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`,
+        {
+          headers: {
+            'X-Goog-Api-Key': PLACES_API_KEY,
+            'X-Goog-FieldMask': 'id,displayName,formattedAddress,location,viewport',
+          },
+        }
+      );
+      const data = await response.json();
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  app.post('/api/places/search-text', async (req: Request, res: Response) => {
+    try {
+      const { textQuery, locationBias, locationRestriction, includedType, minRating, openNow, maxResultCount } = req.body || {};
+      const requestBody: Record<string, unknown> = {
+        textQuery: String(textQuery || 'local business').trim(),
+        maxResultCount: Math.min(Number(maxResultCount) || 10, 20),
+        languageCode: 'en',
+      };
+      if (includedType) requestBody.includedType = includedType;
+      if (minRating) requestBody.minRating = Number(minRating);
+      if (openNow) requestBody.openNow = Boolean(openNow);
+      if (locationBias) requestBody.locationBias = locationBias;
+      if (locationRestriction) requestBody.locationRestriction = locationRestriction;
+
+      const response = await fetch('https://places.googleapis.com/v1/places:searchText', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': PLACES_API_KEY,
+          'X-Goog-FieldMask':
+            'places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,places.location,places.viewport,places.rating,places.userRatingCount,places.websiteUri,places.nationalPhoneNumber,places.internationalPhoneNumber,places.regularOpeningHours,places.photos,places.primaryType,places.types,places.googleMapsUri,places.businessStatus',
+        },
+        body: JSON.stringify(requestBody),
+      });
+      const data = await response.json();
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
   });
 
   // Multi-Engine Business Discovery (Bing Maps, Google Web Search, DuckDuckGo & OSM Directories)
