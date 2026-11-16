@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#040711" />
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="12" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="55%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    <linearGradient id="needleBlue" x1="28" y1="20" x2="44" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <radialGradient id="sweepGlow" cx="0.65" cy="0.35" r="0.65">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Squircle container -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bgGrad)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5" />
+
+  <!-- Subtle radar glow -->
+  <circle cx="32" cy="32" r="22" fill="url(#sweepGlow)" />
+
+  <!-- Precision compass ring -->
+  <circle cx="32" cy="32" r="19" stroke="url(#ringGrad)" stroke-width="3.2" />
+
+  <!-- Cardinal tick notches -->
+  <path d="M32 9.5V12.5M32 51.5V54.5M9.5 32H12.5M51.5 32H54.5" stroke="#60A5FA" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round" />
+
+  <!-- South-West needle (crisp white) -->
+  <path d="M20.2 43.8L28.1 28.1L35.9 35.9L20.2 43.8Z" fill="#FFFFFF" />
+
+  <!-- North-East needle (electric blue) -->
+  <path d="M43.8 20.2L35.9 35.9L28.1 28.1L43.8 20.2Z" fill="url(#needleBlue)" />
+
+  <!-- Center precision pivot -->
+  <circle cx="32" cy="32" r="2.6" fill="#040711" stroke="#FFFFFF" stroke-width="1.2" />
+</svg>
