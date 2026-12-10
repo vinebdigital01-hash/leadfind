@@ -347,10 +347,11 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       setHasSearched(true);
 
       try {
+        const targetResultLimit = hasUnlimitedPlan ? 40 : 10;
         const request: google.maps.places.SearchByTextRequest = {
           textQuery: fullQuery,
           fields: PLACE_FIELDS,
-          maxResultCount: 10,
+          maxResultCount: Math.min(targetResultLimit, 20),
           language: 'en-US',
           rankPreference: activeSearch.rankPreference,
           internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
@@ -398,7 +399,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           try {
             const proxyBody: Record<string, unknown> = {
               textQuery: fullQuery,
-              maxResultCount: 10,
+              maxResultCount: targetResultLimit,
             };
             if (options.includedType) {
               proxyBody.includedType = options.includedType;
@@ -468,6 +469,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               locationLabel: options.locationLabel || locationText,
               lat: biasCenter.lat,
               lng: biasCenter.lng,
+              maxResultCount: targetResultLimit,
             })
           : Promise.resolve<BusinessLead[]>([]);
 
@@ -487,12 +489,15 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         const audited = googlePlaces
           .map(auditPlaceToLead)
           .filter((item: BusinessLead | null): item is BusinessLead => item !== null)
-          .slice(0, 10);
+          .slice(0, hasUnlimitedPlan ? 40 : 10);
 
         const multiLeads =
           multiSettled.status === 'fulfilled' ? multiSettled.value : [];
 
-        const combinedLeads = mergeMultiEngineLeads(audited, multiLeads).slice(0, 10);
+        const combinedLeads = mergeMultiEngineLeads(audited, multiLeads).slice(
+          0,
+          hasUnlimitedPlan ? 50 : 10
+        );
 
         if (combinedLeads.length === 0) {
           setHotLeadBanner(null);

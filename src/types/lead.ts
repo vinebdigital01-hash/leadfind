@@ -45,6 +45,8 @@ export interface ScoreFactor {
 
 export type GmbStatus = 'optimized_gbp' | 'incomplete_gbp' | 'unclaimed_risk';
 
+export type WebsiteType = 'official' | 'social_only' | 'none';
+
 export interface SocialLinks {
   instagram: string | null;
   facebook: string | null;
@@ -136,6 +138,8 @@ export interface BusinessLead {
   isServiceAreaOnly: boolean;
   businessStatus: string | null;
   websiteUri: string | null;
+  websiteType?: WebsiteType;
+  socialWebsitePlatform?: string | null;
   nationalPhone: string | null;
   internationalPhone: string | null;
   rating: number | null;

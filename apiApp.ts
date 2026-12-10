@@ -1304,20 +1304,40 @@ let FIREBASE_WEB_API_KEY =
   process.env.FIREBASE_API_KEY ||
   process.env.VITE_FIREBASE_API_KEY ||
   '';
+let FIREBASE_PROJECT_ID =
+  process.env.FIREBASE_PROJECT_ID ||
+  process.env.GCLOUD_PROJECT ||
+  process.env.GOOGLE_CLOUD_PROJECT ||
+  '';
+let FIRESTORE_DATABASE_ID =
+  process.env.FIRESTORE_DATABASE_ID || '(default)';
+
 try {
   for (const baseDir of [process.cwd(), __dirname, path.resolve(__dirname, '..')]) {
     const fbCfgPath = path.resolve(baseDir, 'firebase-applet-config.json');
     if (fs.existsSync(fbCfgPath)) {
-      const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, 'utf8')) as { apiKey?: string };
-      if (fbCfg?.apiKey) {
-        FIREBASE_WEB_API_KEY = fbCfg.apiKey;
-        break;
-      }
+      const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, 'utf8')) as {
+        apiKey?: string;
+        projectId?: string;
+        firestoreDatabaseId?: string;
+      };
+      if (fbCfg?.apiKey) FIREBASE_WEB_API_KEY = fbCfg.apiKey;
+      if (fbCfg?.projectId) FIREBASE_PROJECT_ID = fbCfg.projectId;
+      if (fbCfg?.firestoreDatabaseId) FIRESTORE_DATABASE_ID = fbCfg.firestoreDatabaseId;
+      if (fbCfg?.apiKey) break;
     }
   }
 } catch {
   // Ignore missing config
 }
+
+const FIRESTORE_DOC_ROOT =
+  FIREBASE_PROJECT_ID && FIRESTORE_DATABASE_ID
+    ? `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents`
+    : '';
+const FIRESTORE_REST_BASE = FIRESTORE_DOC_ROOT
+  ? `https://firestore.googleapis.com/v1/${FIRESTORE_DOC_ROOT}`
+  : '';
 
 const SEARCH_TOKEN_SECRET = crypto
   .createHash('sha256')
@@ -1343,6 +1363,7 @@ interface VerifiedFirebaseUser {
   uid: string;
   email: string;
   emailVerified: boolean;
+  idToken: string;
 }
 
 async function verifyFirebaseBearerToken(req: Request): Promise<VerifiedFirebaseUser | null> {
@@ -1368,6 +1389,7 @@ async function verifyFirebaseBearerToken(req: Request): Promise<VerifiedFirebase
       uid: u.localId,
       email: (u.email || '').trim().toLowerCase(),
       emailVerified: Boolean(u.emailVerified),
+      idToken: token,
     };
   } catch {
     return null;
@@ -1380,7 +1402,7 @@ interface ServerSubscriptionRecord {
   plan: 'weekly_99' | 'monthly_199';
   amountInr: 99 | 199;
   paymentRef: string;
-  paymentToken: string;
+  paymentToken?: string;
   verifiedBy: 'razorpay_api' | 'admin_utr_approved';
   activatedAt: string;
   expiresAt: string;
@@ -1450,6 +1472,138 @@ function writePaymentRequests(store: Record<string, PaymentUtrRequest>): void {
   writeJsonStore(PAYMENT_REQUESTS_FILE, store);
 }
 
+// Authenticated Firestore REST helpers (forward caller's verified Firebase idToken; no Admin SDK keys needed)
+type FsValue =
+  | { stringValue: string }
+  | { integerValue: string }
+  | { doubleValue: number }
+  | { booleanValue: boolean }
+  | { timestampValue: string }
+  | { nullValue: null };
+
+interface FsDocument {
+  name?: string;
+  fields?: Record<string, FsValue>;
+}
+
+function decodeFsField(val?: FsValue): unknown {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return val.stringValue;
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return val.booleanValue;
+  if ('nullValue' in val) return null;
+  return undefined;
+}
+
+function decodeFsDocToMap(doc: FsDocument): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!doc.fields) return out;
+  for (const [k, v] of Object.entries(doc.fields)) {
+    out[k] = decodeFsField(v);
+  }
+  return out;
+}
+
+async function fsFetch(
+  url: string,
+  idToken: string,
+  init: RequestInit = {}
+): Promise<globalThis.Response> {
+  return fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+      ...(init.headers || {}),
+    },
+  });
+}
+
+function parseSubscriptionFromFsDoc(doc: FsDocument): ServerSubscriptionRecord | null {
+  const m = decodeFsDocToMap(doc);
+  const uid = typeof m.uid === 'string' ? m.uid.trim() : '';
+  const plan = m.plan;
+  const verifiedBy = m.verifiedBy;
+  const expiresAt = typeof m.expiresAt === 'string' ? m.expiresAt : '';
+  if (
+    !uid ||
+    (plan !== 'weekly_99' && plan !== 'monthly_199') ||
+    (verifiedBy !== 'razorpay_api' && verifiedBy !== 'admin_utr_approved') ||
+    !expiresAt
+  ) {
+    return null;
+  }
+  const amountInr: 99 | 199 =
+    typeof m.amountInr === 'number' && (m.amountInr === 99 || m.amountInr === 199)
+      ? m.amountInr
+      : plan === 'weekly_99'
+        ? 99
+        : 199;
+  return {
+    uid,
+    email: typeof m.email === 'string' ? m.email : '',
+    plan,
+    amountInr,
+    paymentRef: typeof m.paymentRef === 'string' ? m.paymentRef : '',
+    verifiedBy,
+    activatedAt:
+      typeof m.activatedAt === 'string' ? m.activatedAt : new Date().toISOString(),
+    expiresAt,
+    updatedAt:
+      typeof m.updatedAt === 'string' ? m.updatedAt : new Date().toISOString(),
+  };
+}
+
+function parsePaymentRequestFromFsDoc(doc: FsDocument): PaymentUtrRequest | null {
+  const m = decodeFsDocToMap(doc);
+  const utr = typeof m.utr === 'string' ? m.utr.trim() : '';
+  const uid = typeof m.uid === 'string' ? m.uid.trim() : '';
+  const plan = m.plan;
+  const status = m.status;
+  if (
+    !utr ||
+    !uid ||
+    (plan !== 'weekly_99' && plan !== 'monthly_199') ||
+    (status !== 'pending' && status !== 'approved' && status !== 'rejected')
+  ) {
+    return null;
+  }
+  const amountInr: 99 | 199 =
+    typeof m.amountInr === 'number' && (m.amountInr === 99 || m.amountInr === 199)
+      ? m.amountInr
+      : plan === 'weekly_99'
+        ? 99
+        : 199;
+  return {
+    utr,
+    uid,
+    email: typeof m.email === 'string' ? m.email : '',
+    plan,
+    amountInr,
+    status,
+    note: typeof m.note === 'string' ? m.note : undefined,
+    submittedAt:
+      typeof m.submittedAt === 'string' ? m.submittedAt : new Date().toISOString(),
+    reviewedAt: typeof m.reviewedAt === 'string' ? m.reviewedAt : undefined,
+    reviewedBy: typeof m.reviewedBy === 'string' ? m.reviewedBy : undefined,
+  };
+}
+
+function isValidUnexpiredSubscription(record?: ServerSubscriptionRecord | null): record is ServerSubscriptionRecord {
+  if (!record) return false;
+  if (
+    (record.plan !== 'weekly_99' && record.plan !== 'monthly_199') ||
+    !record.expiresAt ||
+    (record.verifiedBy !== 'razorpay_api' && record.verifiedBy !== 'admin_utr_approved')
+  ) {
+    return false;
+  }
+  const expiresMs = new Date(record.expiresAt).getTime();
+  return Number.isFinite(expiresMs) && expiresMs > Date.now();
+}
+
 function getActiveSubscription(uid?: string | null): ServerSubscriptionRecord | null {
   if (!uid || typeof uid !== 'string') return null;
   const cleanUid = uid.trim();
@@ -1457,12 +1611,7 @@ function getActiveSubscription(uid?: string | null): ServerSubscriptionRecord | 
   const store = readSubscriptions();
   const record = store[cleanUid];
   if (!record) return null;
-  // Require strict server-side verified provenance; purge any legacy auto-activated entries
-  if (
-    (record.plan !== 'weekly_99' && record.plan !== 'monthly_199') ||
-    !record.expiresAt ||
-    (record.verifiedBy !== 'razorpay_api' && record.verifiedBy !== 'admin_utr_approved')
-  ) {
+  if (!isValidUnexpiredSubscription(record)) {
     delete store[cleanUid];
     try {
       writeSubscriptions(store);
@@ -1471,17 +1620,348 @@ function getActiveSubscription(uid?: string | null): ServerSubscriptionRecord | 
     }
     return null;
   }
-  const expiresMs = new Date(record.expiresAt).getTime();
-  if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
-    delete store[cleanUid];
-    try {
-      writeSubscriptions(store);
-    } catch {
-      // Ignore cleanup write errors
-    }
-    return null;
-  }
   return record;
+}
+
+async function getActiveSubscriptionAsync(
+  uid?: string | null,
+  idToken?: string | null
+): Promise<ServerSubscriptionRecord | null> {
+  if (!uid || typeof uid !== 'string') return null;
+  const cleanUid = uid.trim();
+  if (!cleanUid) return null;
+
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(
+        `${FIRESTORE_REST_BASE}/subscriptions/${encodeURIComponent(cleanUid)}`,
+        idToken
+      );
+      if (r.ok) {
+        const doc = (await r.json()) as FsDocument;
+        const parsed = parseSubscriptionFromFsDoc(doc);
+        if (isValidUnexpiredSubscription(parsed)) {
+          const store = readSubscriptions();
+          store[cleanUid] = parsed;
+          writeSubscriptions(store);
+          return parsed;
+        }
+        return null;
+      }
+      if (r.status === 404) {
+        // Authoritatively removed from Firestore: purge stale admin_utr_approved cache, preserve local razorpay_api if valid
+        const store = readSubscriptions();
+        const localRec = store[cleanUid];
+        if (localRec && localRec.verifiedBy === 'razorpay_api' && isValidUnexpiredSubscription(localRec)) {
+          return localRec;
+        }
+        if (localRec) {
+          delete store[cleanUid];
+          writeSubscriptions(store);
+        }
+        return null;
+      }
+    } catch {
+      // Fall through to local fallback on transient network error
+    }
+  }
+
+  return getActiveSubscription(cleanUid);
+}
+
+async function saveSubscriptionToFirestore(
+  record: ServerSubscriptionRecord,
+  idToken: string
+): Promise<boolean> {
+  const store = readSubscriptions();
+  store[record.uid] = record;
+  writeSubscriptions(store);
+
+  if (!FIRESTORE_REST_BASE || !idToken) return false;
+  try {
+    const r = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: `${FIRESTORE_DOC_ROOT}/subscriptions/${record.uid}`,
+              fields: {
+                uid: { stringValue: record.uid },
+                email: { stringValue: record.email },
+                plan: { stringValue: record.plan },
+                amountInr: { integerValue: String(record.amountInr) },
+                paymentRef: { stringValue: record.paymentRef },
+                verifiedBy: { stringValue: record.verifiedBy },
+                activatedAt: { stringValue: record.activatedAt },
+                expiresAt: { stringValue: record.expiresAt },
+              },
+            },
+            updateTransforms: [
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+        ],
+      }),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function deleteSubscriptionFromFirestore(
+  uid: string,
+  idToken: string
+): Promise<void> {
+  const store = readSubscriptions();
+  if (store[uid]) {
+    delete store[uid];
+    writeSubscriptions(store);
+  }
+  if (!FIRESTORE_REST_BASE || !idToken) return;
+  try {
+    await fsFetch(
+      `${FIRESTORE_REST_BASE}/subscriptions/${encodeURIComponent(uid)}`,
+      idToken,
+      { method: 'DELETE' }
+    );
+  } catch {
+    // Ignore network errors
+  }
+}
+
+async function listActiveSubscriptionsAsync(
+  idToken: string
+): Promise<ServerSubscriptionRecord[]> {
+  const merged = new Map<string, ServerSubscriptionRecord>();
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}/subscriptions?pageSize=200`, idToken);
+      if (r.ok) {
+        const data = (await r.json()) as { documents?: FsDocument[] };
+        for (const doc of data.documents ?? []) {
+          const parsed = parseSubscriptionFromFsDoc(doc);
+          if (isValidUnexpiredSubscription(parsed)) {
+            merged.set(parsed.uid, parsed);
+          }
+        }
+        return Array.from(merged.values());
+      }
+    } catch {
+      // Fallback to local store
+    }
+  }
+  for (const sub of Object.values(readSubscriptions())) {
+    if (isValidUnexpiredSubscription(sub)) {
+      merged.set(sub.uid, sub);
+    }
+  }
+  return Array.from(merged.values());
+}
+
+async function getPaymentRequestAsync(
+  utr: string,
+  idToken: string
+): Promise<PaymentUtrRequest | null> {
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(
+        `${FIRESTORE_REST_BASE}/payment_requests/${encodeURIComponent(utr)}`,
+        idToken
+      );
+      if (r.ok) {
+        const doc = (await r.json()) as FsDocument;
+        return parsePaymentRequestFromFsDoc(doc);
+      }
+      if (r.status === 404) {
+        return null;
+      }
+    } catch {
+      // Fallback to local store
+    }
+  }
+  return readPaymentRequests()[utr] ?? null;
+}
+
+async function listPaymentRequestsAsync(
+  idToken: string
+): Promise<PaymentUtrRequest[]> {
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(
+        `${FIRESTORE_REST_BASE}/payment_requests?pageSize=200`,
+        idToken
+      );
+      if (r.ok) {
+        const data = (await r.json()) as { documents?: FsDocument[] };
+        const rows = (data.documents ?? [])
+          .map(parsePaymentRequestFromFsDoc)
+          .filter((row): row is PaymentUtrRequest => row !== null);
+        rows.sort(
+          (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+        );
+        return rows;
+      }
+    } catch {
+      // Fallback to local store
+    }
+  }
+  return Object.values(readPaymentRequests()).sort(
+    (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+  );
+}
+
+async function listUserPaymentRequestsAsync(
+  uid: string,
+  idToken: string
+): Promise<PaymentUtrRequest[]> {
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}:runQuery`, idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'payment_requests' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'uid' },
+                op: 'EQUAL',
+                value: { stringValue: uid },
+              },
+            },
+            limit: 50,
+          },
+        }),
+      });
+      if (r.ok) {
+        const rows = (await r.json()) as { document?: FsDocument }[];
+        const parsed = rows
+          .map((row) => (row.document ? parsePaymentRequestFromFsDoc(row.document) : null))
+          .filter((item): item is PaymentUtrRequest => item !== null);
+        parsed.sort(
+          (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+        );
+        return parsed;
+      }
+    } catch {
+      // Fallback to local store
+    }
+  }
+  const local = Object.values(readPaymentRequests()).filter((r) => r.uid === uid);
+  local.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+  return local;
+}
+
+async function createPaymentRequestInFirestore(
+  entry: PaymentUtrRequest,
+  idToken: string
+): Promise<{ ok: boolean; alreadyExists?: boolean }> {
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/payment_requests/${entry.utr}`,
+                fields: {
+                  utr: { stringValue: entry.utr },
+                  uid: { stringValue: entry.uid },
+                  email: { stringValue: entry.email },
+                  plan: { stringValue: entry.plan },
+                  amountInr: { integerValue: String(entry.amountInr) },
+                  status: { stringValue: 'pending' },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'submittedAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+      });
+      if (r.status === 409) {
+        return { ok: false, alreadyExists: true };
+      }
+      if (!r.ok) {
+        const errText = await r.text().catch(() => '');
+        if (errText.includes('ALREADY_EXISTS') || errText.includes('FAILED_PRECONDITION')) {
+          return { ok: false, alreadyExists: true };
+        }
+        return { ok: false };
+      }
+    } catch {
+      return { ok: false };
+    }
+  }
+  const requests = readPaymentRequests();
+  if (requests[entry.utr]) {
+    return { ok: false, alreadyExists: true };
+  }
+  requests[entry.utr] = entry;
+  writePaymentRequests(requests);
+  return { ok: true };
+}
+
+async function updatePaymentRequestStatusInFirestore(
+  utr: string,
+  patch: {
+    status: 'approved' | 'rejected';
+    reviewedAt: string;
+    reviewedBy: string;
+    note?: string;
+  },
+  idToken: string
+): Promise<boolean> {
+  const requests = readPaymentRequests();
+  if (requests[utr]) {
+    requests[utr] = {
+      ...requests[utr],
+      status: patch.status,
+      reviewedAt: patch.reviewedAt,
+      reviewedBy: patch.reviewedBy,
+      ...(patch.note !== undefined ? { note: patch.note } : {}),
+    };
+    writePaymentRequests(requests);
+  }
+  if (!FIRESTORE_REST_BASE || !idToken) return false;
+  const fieldPaths = ['status', 'reviewedAt', 'reviewedBy'];
+  const fields: Record<string, FsValue> = {
+    status: { stringValue: patch.status },
+    reviewedAt: { stringValue: patch.reviewedAt },
+    reviewedBy: { stringValue: patch.reviewedBy },
+  };
+  if (patch.note !== undefined) {
+    fieldPaths.push('note');
+    fields.note = { stringValue: patch.note };
+  }
+  try {
+    const r = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        writes: [
+          {
+            currentDocument: { exists: true },
+            updateMask: { fieldPaths },
+            update: {
+              name: `${FIRESTORE_DOC_ROOT}/payment_requests/${utr}`,
+              fields,
+            },
+            updateTransforms: [
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+        ],
+      }),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
 }
 
 function isValidUpiUtr(rawRef: string): { valid: boolean; normalized: string; reason?: string } {
@@ -1505,13 +1985,6 @@ function isValidUpiUtr(rawRef: string): { valid: boolean; normalized: string; re
     };
   }
   return { valid: true, normalized };
-}
-
-function getLatestRequestForUid(uid: string): PaymentUtrRequest | null {
-  const all = Object.values(readPaymentRequests()).filter((r) => r.uid === uid);
-  if (all.length === 0) return null;
-  all.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
-  return all[0];
 }
 
 const CURRENT_FREE_RESET_VERSION = 2;
@@ -2036,39 +2509,7 @@ function consumeSearchRateLimit(
     };
   }
 
-  // Paid plan: rolling 1-hour anti-abuse safeguard (also cleared every 12:00 AM reset)
-  const effectiveWindowStart = Math.max(now - SEARCH_WINDOW_MS, record.lastResetAtMs);
-  const recent = record.hourlyTimestamps.filter(
-    (ts) => typeof ts === 'number' && ts > effectiveWindowStart && ts <= now + 1000
-  );
-
-  if (recent.length >= SEARCH_HOURLY_LIMIT) {
-    const oldestInWindow = recent[0];
-    const retryAfterSeconds = Math.max(
-      1,
-      Math.ceil((oldestInWindow + SEARCH_WINDOW_MS - now) / 1000)
-    );
-    record.hourlyTimestamps = recent;
-    store[rateKey] = record;
-    try {
-      writeSearchRateLimits(store);
-    } catch {
-      // Ignore cleanup write error
-    }
-    return {
-      allowed: false,
-      retryAfterSeconds,
-      freeSearchesUsed: 0,
-      freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
-      nextResetAt: nextResetIso,
-      nextResetAtMs: record.nextResetAtMs,
-      lastResetAtMs: record.lastResetAtMs,
-      lastSearchAtMs: record.lastSearchAtMs,
-    };
-  }
-
-  recent.push(now);
-  record.hourlyTimestamps = recent;
+  // Paid plan: truly unlimited searches without hourly search rate limits
   record.lastSearchAtMs = now;
   store[rateKey] = record;
   try {
@@ -2165,7 +2606,7 @@ export function createApiApp(): express.Express {
     };
     const uid = verifiedUser.uid;
     const tzOffsetMinutes = normalizeTzOffsetMinutes(rawTz);
-    const isPaid = Boolean(getActiveSubscription(uid));
+    const isPaid = Boolean(await getActiveSubscriptionAsync(uid, verifiedUser.idToken));
     const cookieQuota = readSignedQuotaCookie(req, uid);
     const result = consumeSearchRateLimit(
       `uid:${uid}`,
@@ -2230,7 +2671,7 @@ export function createApiApp(): express.Express {
 
     const uid = verifiedUser.uid;
     const tzOffsetMinutes = normalizeTzOffsetMinutes(req.query.tzOffsetMinutes);
-    const active = getActiveSubscription(uid);
+    const active = await getActiveSubscriptionAsync(uid, verifiedUser.idToken);
     const cookieQuota = readSignedQuotaCookie(req, uid);
     const quota = getSearchQuotaState(`uid:${uid}`, Boolean(active), tzOffsetMinutes, cookieQuota);
     if (!active) {
@@ -2242,17 +2683,21 @@ export function createApiApp(): express.Express {
         lastSearchAtMs: quota.lastSearchAtMs,
       });
     }
-    const latestRequest = getLatestRequestForUid(uid);
+    const userRequests = await listUserPaymentRequestsAsync(uid, verifiedUser.idToken);
+    const latestRequest = userRequests[0] ?? null;
     const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
     const razorpayEnabled = Boolean(
       razorpayKeyId && process.env.RAZORPAY_KEY_SECRET?.trim()
     );
     const adminUser = Boolean(verifiedUser.emailVerified && isAdminEmail(verifiedUser.email));
     const allActiveSubs = adminUser
-      ? Object.values(readSubscriptions()).filter((s) => getActiveSubscription(s.uid) !== null)
+      ? await listActiveSubscriptionsAsync(verifiedUser.idToken)
+      : [];
+    const allRequests = adminUser
+      ? await listPaymentRequestsAsync(verifiedUser.idToken)
       : [];
     const pendingUtrCount = adminUser
-      ? Object.values(readPaymentRequests()).filter((r) => r.status === 'pending').length
+      ? allRequests.filter((r) => r.status === 'pending').length
       : 0;
     const activePaidCount = allActiveSubs.length;
     const totalRevenueInr = allActiveSubs.reduce((acc, s) => acc + (s.amountInr || 0), 0);
@@ -2319,10 +2764,8 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const requests = readPaymentRequests();
-    const userPendingCount = Object.values(requests).filter(
-      (r) => r.uid === verifiedUser.uid && r.status === 'pending'
-    ).length;
+    const userRequests = await listUserPaymentRequestsAsync(verifiedUser.uid, verifiedUser.idToken);
+    const userPendingCount = userRequests.filter((r) => r.status === 'pending').length;
     if (userPendingCount >= 3) {
       res.status(429).json({
         ok: false,
@@ -2337,26 +2780,20 @@ export function createApiApp(): express.Express {
       });
       return;
     }
-    const existing = requests[utrCheck.normalized];
-    if (existing) {
-      if (existing.uid !== verifiedUser.uid) {
-        res.status(409).json({
-          ok: false,
-          error: 'This 12-digit UTR has already been submitted on another account.',
-        });
-        return;
-      }
-      if (existing.status === 'pending') {
+
+    const existingMine = userRequests.find((r) => r.utr === utrCheck.normalized);
+    if (existingMine) {
+      if (existingMine.status === 'pending') {
         res.status(409).json({
           ok: false,
           error: `UTR ${utrCheck.normalized} is already queued and awaiting bank/UPI verification.`,
         });
         return;
       }
-      if (existing.status === 'rejected') {
+      if (existingMine.status === 'rejected') {
         res.status(400).json({
           ok: false,
-          error: existing.note || `UTR ${utrCheck.normalized} was rejected as not received. Enter a valid UTR.`,
+          error: existingMine.note || `UTR ${utrCheck.normalized} was rejected as not received. Enter a valid UTR.`,
         });
         return;
       }
@@ -2378,8 +2815,22 @@ export function createApiApp(): express.Express {
       status: 'pending',
       submittedAt: nowIso,
     };
-    requests[utrCheck.normalized] = entry;
-    writePaymentRequests(requests);
+
+    const created = await createPaymentRequestInFirestore(entry, verifiedUser.idToken);
+    if (!created.ok) {
+      if (created.alreadyExists) {
+        res.status(409).json({
+          ok: false,
+          error: 'This 12-digit UTR has already been submitted on another account.',
+        });
+        return;
+      }
+      res.status(503).json({
+        ok: false,
+        error: 'Unable to save UTR verification request right now. Please try again.',
+      });
+      return;
+    }
 
     res.json({
       ok: true,
@@ -2537,12 +2988,8 @@ export function createApiApp(): express.Express {
       res.status(403).json({ ok: false, error: 'Admin access required.' });
       return;
     }
-    const requests = Object.values(readPaymentRequests()).sort(
-      (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
-    );
-    const subscriptions = Object.values(readSubscriptions()).filter((s) =>
-      getActiveSubscription(s.uid) !== null
-    );
+    const requests = await listPaymentRequestsAsync(verifiedUser.idToken);
+    const subscriptions = await listActiveSubscriptionsAsync(verifiedUser.idToken);
     const limitsStore = readSearchRateLimits();
     const now = Date.now();
     const exhaustedFreeCount = Object.values(limitsStore).filter((raw) => {
@@ -2582,8 +3029,7 @@ export function createApiApp(): express.Express {
     }
     const { utr } = req.body as { utr?: string };
     const cleanUtr = (utr || '').trim();
-    const requests = readPaymentRequests();
-    const entry = requests[cleanUtr];
+    const entry = cleanUtr ? await getPaymentRequestAsync(cleanUtr, verifiedUser.idToken) : null;
     if (!entry) {
       res.status(404).json({ ok: false, error: 'UTR request not found.' });
       return;
@@ -2596,25 +3042,30 @@ export function createApiApp(): express.Express {
     entry.status = 'approved';
     entry.reviewedAt = nowIso;
     entry.reviewedBy = verifiedUser.email;
-    requests[cleanUtr] = entry;
-    writePaymentRequests(requests);
+    await updatePaymentRequestStatusInFirestore(
+      cleanUtr,
+      {
+        status: 'approved',
+        reviewedAt: nowIso,
+        reviewedBy: verifiedUser.email,
+      },
+      verifiedUser.idToken
+    );
 
-    const subs = readSubscriptions();
-    subs[entry.uid] = {
+    const subscription: ServerSubscriptionRecord = {
       uid: entry.uid,
       email: entry.email,
       plan: entry.plan,
       amountInr: entry.amountInr,
       paymentRef: entry.utr,
-      paymentToken: crypto.randomBytes(24).toString('hex'),
       verifiedBy: 'admin_utr_approved',
       activatedAt: nowIso,
       expiresAt,
       updatedAt: nowIso,
     };
-    writeSubscriptions(subs);
+    await saveSubscriptionToFirestore(subscription, verifiedUser.idToken);
 
-    res.json({ ok: true, approved: entry, subscription: subs[entry.uid] });
+    res.json({ ok: true, approved: entry, subscription });
   });
 
   // Admin: Reject a fake / unreceived UTR
@@ -2626,24 +3077,32 @@ export function createApiApp(): express.Express {
     }
     const { utr, note } = req.body as { utr?: string; note?: string };
     const cleanUtr = (utr || '').trim();
-    const requests = readPaymentRequests();
-    const entry = requests[cleanUtr];
+    const entry = cleanUtr ? await getPaymentRequestAsync(cleanUtr, verifiedUser.idToken) : null;
     if (!entry) {
       res.status(404).json({ ok: false, error: 'UTR request not found.' });
       return;
     }
 
+    const cleanNote = (note || 'UTR not matched in bank/UPI statement.').slice(0, 200);
+    const reviewedAt = new Date().toISOString();
     entry.status = 'rejected';
-    entry.note = (note || 'UTR not matched in bank/UPI statement.').slice(0, 200);
-    entry.reviewedAt = new Date().toISOString();
+    entry.note = cleanNote;
+    entry.reviewedAt = reviewedAt;
     entry.reviewedBy = verifiedUser.email;
-    requests[cleanUtr] = entry;
-    writePaymentRequests(requests);
+    await updatePaymentRequestStatusInFirestore(
+      cleanUtr,
+      {
+        status: 'rejected',
+        reviewedAt,
+        reviewedBy: verifiedUser.email,
+        note: cleanNote,
+      },
+      verifiedUser.idToken
+    );
 
-    const subs = readSubscriptions();
-    if (subs[entry.uid]?.paymentRef === cleanUtr) {
-      delete subs[entry.uid];
-      writeSubscriptions(subs);
+    const activeSub = await getActiveSubscriptionAsync(entry.uid, verifiedUser.idToken);
+    if (activeSub?.paymentRef === cleanUtr) {
+      await deleteSubscriptionFromFirestore(entry.uid, verifiedUser.idToken);
     }
 
     res.json({ ok: true, rejected: entry });
@@ -2658,14 +3117,18 @@ export function createApiApp(): express.Express {
     }
     const { uid, all } = req.body as { uid?: string; all?: boolean };
     if (all) {
+      const subs = await listActiveSubscriptionsAsync(verifiedUser.idToken);
+      await Promise.all(
+        subs.map((s) => deleteSubscriptionFromFirestore(s.uid, verifiedUser.idToken))
+      );
       writeSubscriptions({});
       res.json({ ok: true, clearedAll: true });
       return;
     }
     const cleanUid = (uid || '').trim();
-    const subs = readSubscriptions();
-    delete subs[cleanUid];
-    writeSubscriptions(subs);
+    if (cleanUid) {
+      await deleteSubscriptionFromFirestore(cleanUid, verifiedUser.idToken);
+    }
     res.json({ ok: true, revokedUid: cleanUid });
   });
 
@@ -2708,17 +3171,12 @@ export function createApiApp(): express.Express {
       offerSummary?: string;
     };
 
-    if (!getActiveSubscription(verifiedUser.uid)) {
+    if (!(await getActiveSubscriptionAsync(verifiedUser.uid, verifiedUser.idToken))) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,
         error: 'Active paid plan (₹99/week or ₹199/month) verified on server is required for AI Lead Audit & Ice-Breakers.',
       });
-      return;
-    }
-
-    if (!checkBurstLimit(`ai_summary:${verifiedUser.uid}`, 40, 60 * 60 * 1000)) {
-      res.status(429).json({ ok: false, error: 'AI summary rate limit reached. Please try again in a few minutes.' });
       return;
     }
 
@@ -2836,7 +3294,7 @@ export function createApiApp(): express.Express {
       tzOffsetMinutes?: number;
     };
     const resolvedUid = verifiedUser.uid;
-    const hasPaid = Boolean(getActiveSubscription(resolvedUid));
+    const hasPaid = Boolean(await getActiveSubscriptionAsync(resolvedUid, verifiedUser.idToken));
     const cookieQuota = readSignedQuotaCookie(req, resolvedUid);
     const hasFreeAccess = hasActiveFreeEnrichmentAccess(
       resolvedUid,
@@ -2854,8 +3312,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const enrichCap = hasPaid ? 120 : 30;
-    if (!checkBurstLimit(`enrich:${resolvedUid}`, enrichCap, 60 * 60 * 1000)) {
+    if (!hasPaid && !checkBurstLimit(`enrich:${resolvedUid}`, 30, 60 * 60 * 1000)) {
       res.status(429).json({
         ok: false,
         error: 'Enrichment rate limit reached. Please wait a few minutes before enriching more leads.',
@@ -3435,39 +3892,75 @@ export function createApiApp(): express.Express {
         maxResultCount?: number;
       };
       const uid = verifiedUser.uid;
-      const isPaidUser = Boolean(getActiveSubscription(uid));
+      const isPaidUser = Boolean(await getActiveSubscriptionAsync(uid, verifiedUser.idToken));
       const tokenOk = verifySearchTokenForUid(searchToken, uid, { consume: true, scope: 'places_text' });
       if (!tokenOk) {
         res.status(403).json({ error: 'Valid single-use search authorization token is required.' });
         return;
       }
-      if (!checkBurstLimit(`places_text:${uid}`, isPaidUser ? 30 : 12, 60 * 60 * 1000)) {
+      if (!isPaidUser && !checkBurstLimit(`places_text:${uid}`, 12, 60 * 60 * 1000)) {
         res.status(429).json({ error: 'Search temporarily paused due to high scan activity.' });
         return;
       }
-      const requestBody: Record<string, unknown> = {
+
+      const requestedMax = Math.max(1, Number(maxResultCount) || 10);
+      const maxCap = isPaidUser ? 60 : 10;
+      const targetTotal = Math.min(requestedMax, maxCap);
+      const pageSize = Math.min(targetTotal, 20);
+      const maxPages = isPaidUser ? Math.ceil(targetTotal / 20) : 1;
+
+      const baseBody: Record<string, unknown> = {
         textQuery: String(textQuery || 'local business').trim().slice(0, 140),
-        maxResultCount: Math.min(Math.max(1, Number(maxResultCount) || 10), 20),
+        pageSize,
         languageCode: 'en',
       };
-      if (includedType && typeof includedType === 'string') requestBody.includedType = includedType.slice(0, 60);
-      if (minRating) requestBody.minRating = Math.max(1, Math.min(5, Number(minRating)));
-      if (openNow) requestBody.openNow = Boolean(openNow);
-      if (locationBias) requestBody.locationBias = locationBias;
-      if (locationRestriction) requestBody.locationRestriction = locationRestriction;
+      if (includedType && typeof includedType === 'string') baseBody.includedType = includedType.slice(0, 60);
+      if (minRating) baseBody.minRating = Math.max(1, Math.min(5, Number(minRating)));
+      if (openNow) baseBody.openNow = Boolean(openNow);
+      if (locationBias) baseBody.locationBias = locationBias;
+      if (locationRestriction) baseBody.locationRestriction = locationRestriction;
 
-      const response = await fetch('https://places.googleapis.com/v1/places:searchText', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Goog-Api-Key': PLACES_API_KEY,
-          'X-Goog-FieldMask':
-            'places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,places.location,places.viewport,places.rating,places.userRatingCount,places.websiteUri,places.nationalPhoneNumber,places.internationalPhoneNumber,places.regularOpeningHours,places.photos,places.primaryType,places.types,places.googleMapsUri,places.businessStatus',
-        },
-        body: JSON.stringify(requestBody),
-      });
-      const data = await response.json();
-      res.json(data);
+      const fieldMask =
+        'places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,places.location,places.viewport,places.rating,places.userRatingCount,places.websiteUri,places.nationalPhoneNumber,places.internationalPhoneNumber,places.regularOpeningHours,places.photos,places.primaryType,places.types,places.googleMapsUri,places.businessStatus,nextPageToken';
+
+      const allPlaces: Record<string, unknown>[] = [];
+      const seenPlaceIds = new Set<string>();
+      let nextPageToken: string | undefined;
+
+      for (let page = 0; page < maxPages && allPlaces.length < targetTotal; page++) {
+        const reqBody = nextPageToken ? { ...baseBody, pageToken: nextPageToken } : baseBody;
+        const response = await fetch('https://places.googleapis.com/v1/places:searchText', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': PLACES_API_KEY,
+            'X-Goog-FieldMask': fieldMask,
+          },
+          body: JSON.stringify(reqBody),
+        });
+        const data = (await response.json()) as {
+          places?: Record<string, unknown>[];
+          nextPageToken?: string;
+        };
+        if (!response.ok) {
+          if (allPlaces.length === 0) {
+            res.status(response.status).json(data);
+            return;
+          }
+          break;
+        }
+        const batch = Array.isArray(data?.places) ? data.places : [];
+        for (const p of batch) {
+          const pid = typeof p.id === 'string' ? p.id : '';
+          if (pid && seenPlaceIds.has(pid)) continue;
+          if (pid) seenPlaceIds.add(pid);
+          allPlaces.push(p);
+        }
+        nextPageToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken : undefined;
+        if (!nextPageToken || batch.length === 0) break;
+      }
+
+      res.json({ places: allPlaces.slice(0, targetTotal) });
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }
@@ -3480,16 +3973,20 @@ export function createApiApp(): express.Express {
       res.status(401).json({ ok: false, error: 'Sign in with Google required to run a search.' });
       return;
     }
-    const { searchToken, query, locationLabel, lat, lng, tzOffsetMinutes } = req.body as {
+    const { searchToken, query, locationLabel, lat, lng, tzOffsetMinutes, maxResultCount } = req.body as {
       searchToken?: string;
       query?: string;
       locationLabel?: string;
       lat?: number | null;
       lng?: number | null;
       tzOffsetMinutes?: number;
+      maxResultCount?: number;
     };
     const resolvedUid = verifiedUser.uid;
-    const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
+    const isPaidUser = Boolean(await getActiveSubscriptionAsync(resolvedUid, verifiedUser.idToken));
+    const targetMaxLeads = isPaidUser
+      ? Math.min(Math.max(10, Number(maxResultCount) || 40), 40)
+      : 10;
     if (!verifySearchTokenForUid(searchToken, resolvedUid, { consume: true, scope: 'search' })) {
       const limitCheck = consumeSearchRateLimit(
         `uid:${resolvedUid}`,
@@ -3556,8 +4053,9 @@ export function createApiApp(): express.Express {
     const geminiDiscoveryTask = async () => {
       if (!ai || Date.now() < googleSearchCooldownUntil) return;
       try {
+        const geminiCount = isPaidUser ? 20 : 8;
         const prompt =
-          `Search across Bing Maps, Google Web Search, YellowPages, Justdial, Yelp, and local business directories for up to 8 real "${trimmedQuery}" businesses in "${trimmedLoc || 'nearby area'}".\n` +
+          `Search across Bing Maps, Google Web Search, YellowPages, Justdial, Yelp, and local business directories for up to ${geminiCount} real "${trimmedQuery}" businesses in "${trimmedLoc || 'nearby area'}".\n` +
           `Focus especially on finding local businesses, their owners/founders if listed, public contact emails, phone numbers, addresses, and whether they have an official website or not.\n` +
           `Return ONLY a JSON array of objects:\n` +
           `[\n` +
@@ -3603,9 +4101,10 @@ export function createApiApp(): express.Express {
     // 2. OpenStreetMap / Nominatim local map POIs (captures businesses listed on OpenStreetMap/Bing maps without GMB)
     const osmTask = async () => {
       try {
+        const osmLimit = isPaidUser ? 15 : 6;
         const osmUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
           `${trimmedQuery} ${trimmedLoc}`
-        )}&format=jsonv2&addressdetails=1&extratags=1&limit=6`;
+        )}&format=jsonv2&addressdetails=1&extratags=1&limit=${osmLimit}`;
         const r = await fetch(osmUrl, {
           headers: {
             'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
@@ -3654,7 +4153,7 @@ export function createApiApp(): express.Express {
       const ddg = await searchDuckDuckGoHtml(
         `${trimmedQuery} ${trimmedLoc}`.trim()
       );
-      for (const r of ddg.results.slice(0, 6)) {
+      for (const r of ddg.results.slice(0, isPaidUser ? 15 : 6)) {
         const cleanTitle = r.title.split('|')[0]?.split(' - ')[0]?.trim();
         if (
           !cleanTitle ||
@@ -3683,6 +4182,7 @@ export function createApiApp(): express.Express {
           website:
             lowerUrl.includes('yelp.') ||
             lowerUrl.includes('facebook.') ||
+            lowerUrl.includes('instagram.') ||
             lowerUrl.includes('yellowpages.') ||
             lowerUrl.includes('justdial.')
               ? null
@@ -3700,7 +4200,7 @@ export function createApiApp(): express.Express {
     const baseLat = typeof lat === 'number' ? lat : null;
     const baseLng = typeof lng === 'number' ? lng : null;
 
-    const leads = collected.slice(0, 10).map((item, idx) => {
+    const leads = collected.slice(0, targetMaxLeads).map((item, idx) => {
       const safeSlug = item.name
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
@@ -3793,7 +4293,7 @@ export function createApiApp(): express.Express {
     };
 
     const resolvedUid = verifiedUser.uid;
-    const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
+    const isPaidUser = Boolean(await getActiveSubscriptionAsync(resolvedUid, verifiedUser.idToken));
     let quotaMeta: {
       freeSearchesUsed?: number;
       freeSearchesRemaining?: number;
@@ -4093,7 +4593,7 @@ export function createApiApp(): express.Express {
       };
     };
 
-    if (!getActiveSubscription(verifiedUser.uid)) {
+    if (!(await getActiveSubscriptionAsync(verifiedUser.uid, verifiedUser.idToken))) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,
@@ -4229,7 +4729,7 @@ export function createApiApp(): express.Express {
       };
     };
 
-    if (!getActiveSubscription(verifiedUser.uid)) {
+    if (!(await getActiveSubscriptionAsync(verifiedUser.uid, verifiedUser.idToken))) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,

@@ -296,6 +296,18 @@ export function useAuthAndAccount() {
             isServiceAreaOnly: Boolean(d.isServiceAreaOnly),
             businessStatus: d.businessStatus || null,
             websiteUri: d.websiteUri || null,
+            websiteType:
+              d.websiteType === 'official' ||
+              d.websiteType === 'social_only' ||
+              d.websiteType === 'none'
+                ? d.websiteType
+                : d.hasWebsite
+                  ? 'official'
+                  : 'none',
+            socialWebsitePlatform:
+              typeof d.socialWebsitePlatform === 'string'
+                ? d.socialWebsitePlatform
+                : null,
             nationalPhone: d.nationalPhone || null,
             internationalPhone: d.internationalPhone || null,
             rating: typeof d.rating === 'number' ? d.rating : null,
@@ -850,6 +862,10 @@ export function useAuthAndAccount() {
           isServiceAreaOnly: lead.isServiceAreaOnly,
           businessStatus: lead.businessStatus,
           websiteUri: lead.websiteUri ? lead.websiteUri.slice(0, 500) : null,
+          websiteType: lead.websiteType ?? (lead.hasWebsite ? 'official' : 'none'),
+          socialWebsitePlatform: lead.socialWebsitePlatform
+            ? lead.socialWebsitePlatform.slice(0, 60)
+            : null,
           nationalPhone: lead.nationalPhone ? lead.nationalPhone.slice(0, 60) : null,
           internationalPhone: lead.internationalPhone
             ? lead.internationalPhone.slice(0, 60)

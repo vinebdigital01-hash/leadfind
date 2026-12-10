@@ -594,7 +594,9 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                     className={
                       lead.hasWebsite
                         ? 'text-emerald-700 font-semibold'
-                        : 'text-red-700 font-semibold'
+                        : lead.websiteType === 'social_only'
+                          ? 'text-amber-700 font-semibold'
+                          : 'text-red-700 font-semibold'
                     }
                   >
                     {lead.opportunityLabel}
@@ -782,7 +784,19 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                   <Globe className="w-4 h-4 text-slate-400" />
                   Website
                 </span>
-                {lead.websiteUri ? (
+                {lead.websiteType === 'social_only' && lead.websiteUri ? (
+                  <a
+                    href={lead.websiteUri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-amber-700 font-semibold hover:underline truncate max-w-[270px] inline-flex items-center gap-1"
+                    title="No official website — only a social/directory link is listed on Google Maps"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    Only {lead.socialWebsitePlatform || 'Social'} Link (No Official Site)
+                    <ExternalLink className="w-3 h-3 shrink-0" />
+                  </a>
+                ) : lead.websiteUri ? (
                   <a
                     href={lead.websiteUri}
                     target="_blank"

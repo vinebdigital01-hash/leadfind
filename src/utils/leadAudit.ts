@@ -11,8 +11,52 @@ import {
   SearchPreset,
   SearchSourceLink,
   SocialEnrichmentState,
+  WebsiteType,
 } from '../types/lead';
 import { auth } from '../firebase';
+
+const SOCIAL_SITE_RULES: { label: string; hosts: string[] }[] = [
+  { label: 'Instagram', hosts: ['instagram.com', 'instagr.am'] },
+  { label: 'Facebook', hosts: ['facebook.com', 'fb.com', 'fb.me'] },
+  {
+    label: 'Link-in-Bio',
+    hosts: ['linktr.ee', 'bio.link', 'beacons.ai', 'linkin.bio', 'taplink.cc', 'campsite.bio'],
+  },
+  { label: 'WhatsApp', hosts: ['wa.me', 'api.whatsapp.com', 'chat.whatsapp.com', 'whatsapp.com'] },
+  { label: 'YouTube', hosts: ['youtube.com', 'youtu.be'] },
+  { label: 'LinkedIn', hosts: ['linkedin.com'] },
+  { label: 'X / Twitter', hosts: ['x.com', 'twitter.com'] },
+  { label: 'Justdial', hosts: ['justdial.com'] },
+  { label: 'IndiaMART', hosts: ['indiamart.com'] },
+  { label: 'Sulekha', hosts: ['sulekha.com'] },
+  { label: 'Yelp', hosts: ['yelp.com'] },
+];
+
+export function classifyWebsiteUri(url: string | null | undefined): {
+  websiteType: WebsiteType;
+  socialWebsitePlatform: string | null;
+  hasOfficialWebsite: boolean;
+} {
+  if (!url || !url.trim()) {
+    return { websiteType: 'none', socialWebsitePlatform: null, hasOfficialWebsite: false };
+  }
+  try {
+    const parsed = new URL(url.trim().startsWith('http') ? url.trim() : `https://${url.trim()}`);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    for (const rule of SOCIAL_SITE_RULES) {
+      if (rule.hosts.some((h) => host === h || host.endsWith(`.${h}`))) {
+        return {
+          websiteType: 'social_only',
+          socialWebsitePlatform: rule.label,
+          hasOfficialWebsite: false,
+        };
+      }
+    }
+    return { websiteType: 'official', socialWebsitePlatform: null, hasOfficialWebsite: true };
+  } catch {
+    return { websiteType: 'none', socialWebsitePlatform: null, hasOfficialWebsite: false };
+  }
+}
 
 export const SEARCH_PRESETS: SearchPreset[] = [
   { id: 'dentist', label: 'Dental Clinics', query: 'dental clinic', includedType: 'dentist' },
@@ -187,6 +231,7 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
 
   const gaps: DigitalGap[] = [];
   const gmbMissingChecks: string[] = [];
+  const siteClass = classifyWebsiteUri(websiteUri);
   const hasPhone = Boolean(nationalPhone || internationalPhone);
   let gbpMissingWeight = 0;
 
@@ -196,6 +241,13 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
       label: 'No Website',
       severity: 'high',
       pitchAngle: 'Missing an official website link on Google Maps, losing high-intent searchers.',
+    });
+  } else if (siteClass.websiteType === 'social_only') {
+    gaps.push({
+      code: 'no_website',
+      label: `Only ${siteClass.socialWebsitePlatform} Link`,
+      severity: 'high',
+      pitchAngle: `Google Maps links to a ${siteClass.socialWebsitePlatform} page instead of an official website — losing search trust and direct bookings.`,
     });
   }
 
@@ -260,9 +312,13 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
     }
   }
 
-  const hasWebsite = Boolean(websiteUri);
+  const hasWebsite = siteClass.hasOfficialWebsite;
   if (!hasWebsite && gbpMissingWeight > 0) {
-    gmbMissingChecks.push('Website not linked to GBP');
+    gmbMissingChecks.push(
+      siteClass.websiteType === 'social_only'
+        ? `Only ${siteClass.socialWebsitePlatform} link on GBP (no official site)`
+        : 'Website not linked to GBP'
+    );
     gbpMissingWeight += 1;
   }
 
@@ -272,11 +328,14 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
       ? 'profile_gap'
       : 'complete';
 
-  const opportunityLabel = !hasWebsite
-    ? 'No Website'
-    : gaps.length > 0
-      ? `${gaps.length} Profile Gap${gaps.length > 1 ? 's' : ''}`
-      : 'Complete Profile';
+  const opportunityLabel =
+    siteClass.websiteType === 'social_only'
+      ? `Only ${siteClass.socialWebsitePlatform}`
+      : !hasWebsite
+        ? 'No Website'
+        : gaps.length > 0
+          ? `${gaps.length} Profile Gap${gaps.length > 1 ? 's' : ''}`
+          : 'Complete Profile';
 
   let gmbStatus: GmbStatus = 'optimized_gbp';
   let gmbStatusLabel = 'Optimized GMB';
@@ -320,6 +379,8 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
     isServiceAreaOnly,
     businessStatus: place.businessStatus || null,
     websiteUri,
+    websiteType: siteClass.websiteType,
+    socialWebsitePlatform: siteClass.socialWebsitePlatform,
     nationalPhone,
     internationalPhone,
     rating,
@@ -352,11 +413,11 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
       email: null,
       emails: [],
       socials: {
-        instagram: null,
-        facebook: null,
-        linkedin: null,
-        youtube: null,
-        x: null,
+        instagram: siteClass.socialWebsitePlatform === 'Instagram' ? websiteUri : null,
+        facebook: siteClass.socialWebsitePlatform === 'Facebook' ? websiteUri : null,
+        linkedin: siteClass.socialWebsitePlatform === 'LinkedIn' ? websiteUri : null,
+        youtube: siteClass.socialWebsitePlatform === 'YouTube' ? websiteUri : null,
+        x: siteClass.socialWebsitePlatform === 'X / Twitter' ? websiteUri : null,
       },
       searchSources: [],
     },
@@ -462,6 +523,7 @@ export async function searchMultiEngineBusinesses(params: {
   locationLabel?: string;
   lat?: number | null;
   lng?: number | null;
+  maxResultCount?: number;
 }): Promise<BusinessLead[]> {
   try {
     const idToken = await auth.currentUser?.getIdToken();
@@ -499,18 +561,26 @@ export async function searchMultiEngineBusinesses(params: {
     if (!data.ok || !Array.isArray(data.leads)) return [];
 
     return data.leads.map((item) => {
-      const hasWebsite = Boolean(item.websiteUri);
+      const siteClass = classifyWebsiteUri(item.websiteUri);
+      const hasWebsite = siteClass.hasOfficialWebsite;
       const hasPhone = Boolean(item.phone);
       const gaps: DigitalGap[] = [];
       const gmbMissingChecks: string[] = [];
 
-      if (!hasWebsite) {
+      if (!item.websiteUri) {
         gaps.push({
           code: 'no_website',
           label: 'No Website',
           severity: 'high',
           pitchAngle:
             'No official website found across Bing, Google Web, or local directories.',
+        });
+      } else if (siteClass.websiteType === 'social_only') {
+        gaps.push({
+          code: 'no_website',
+          label: `Only ${siteClass.socialWebsitePlatform} Link`,
+          severity: 'high',
+          pitchAngle: `Directory links to a ${siteClass.socialWebsitePlatform} page instead of an official website.`,
         });
       }
       if (!hasPhone) {
@@ -557,9 +627,12 @@ export async function searchMultiEngineBusinesses(params: {
           ? 'profile_gap'
           : 'complete';
 
-      const opportunityLabel = !hasWebsite
-        ? 'No Website'
-        : `${gaps.length} Profile Gap${gaps.length === 1 ? '' : 's'}`;
+      const opportunityLabel =
+        siteClass.websiteType === 'social_only'
+          ? `Only ${siteClass.socialWebsitePlatform}`
+          : !hasWebsite
+            ? 'No Website'
+            : `${gaps.length} Profile Gap${gaps.length === 1 ? '' : 's'}`;
 
       return {
         id: item.id,
@@ -572,6 +645,8 @@ export async function searchMultiEngineBusinesses(params: {
         isServiceAreaOnly: item.lat === null || item.lng === null,
         businessStatus: 'OPERATIONAL',
         websiteUri: item.websiteUri,
+        websiteType: siteClass.websiteType,
+        socialWebsitePlatform: siteClass.socialWebsitePlatform,
         nationalPhone: item.phone,
         internationalPhone: item.phone,
         rating: item.rating,
@@ -1187,7 +1262,11 @@ export function exportLeadsToCsv(
       leadScore.score,
       leadScore.tierLabel,
       lead.gmbStatusLabel,
-      lead.hasWebsite ? 'Has Website' : 'NO WEBSITE',
+      lead.websiteType === 'social_only'
+        ? `SOCIAL ONLY (${lead.socialWebsitePlatform || 'Social'})`
+        : lead.hasWebsite
+          ? 'Has Website'
+          : 'NO WEBSITE',
       lead.websiteUri ?? lead.socialEnrichment?.discoveredWebsite ?? '',
       ownerName,
       ownerEmail,

@@ -256,8 +256,20 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                       Status: {statusDisplay.label}
                     </span>
                   )}
-                  <span className={lead.hasWebsite ? 'text-emerald-700' : 'text-red-700 font-semibold'}>
-                    {lead.hasWebsite ? 'Has Website' : 'No Website'}
+                  <span
+                    className={
+                      lead.hasWebsite
+                        ? 'text-emerald-700'
+                        : lead.websiteType === 'social_only'
+                          ? 'text-amber-700 font-semibold'
+                          : 'text-red-700 font-semibold'
+                    }
+                  >
+                    {lead.websiteType === 'social_only'
+                      ? `Only ${lead.socialWebsitePlatform || 'Social'} Link`
+                      : lead.hasWebsite
+                        ? 'Has Website'
+                        : 'No Website'}
                   </span>
                   {lead.rating !== null && (
                     <span className="font-mono text-slate-700 tabular-nums">
@@ -588,6 +600,19 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                           >
                             <Globe className="w-3.5 h-3.5 shrink-0" />
                             Web: {lead.socialEnrichment.discoveredWebsite.replace(/^https?:\/\/(www\.)?/, '').split('/')[0]}
+                            <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
+                          </a>
+                        ) : lead.websiteType === 'social_only' && lead.websiteUri ? (
+                          <a
+                            href={lead.websiteUri}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 hover:underline whitespace-nowrap max-w-[190px] truncate"
+                            title={`Google Maps links to ${lead.socialWebsitePlatform || 'a social page'} instead of an official website`}
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            Only {lead.socialWebsitePlatform || 'Social'} Link
                             <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
                           </a>
                         ) : (

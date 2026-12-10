@@ -54,6 +54,8 @@
         "formattedAddress": { "type": "string", "maxLength": 300 },
         "shortAddress": { "type": "string", "maxLength": 300 },
         "websiteUri": { "type": "string", "maxLength": 500 },
+        "websiteType": { "type": "string", "enum": ["official", "social_only", "none"] },
+        "socialWebsitePlatform": { "type": "string", "maxLength": 60 },
         "nationalPhone": { "type": "string", "maxLength": 60 },
         "internationalPhone": { "type": "string", "maxLength": 60 },
         "googleMapsUri": { "type": "string", "maxLength": 500 },
@@ -70,6 +72,42 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["ownerUid", "id", "name", "status", "updatedAt"]
+    },
+    "Subscription": {
+      "title": "Verified Paid Subscription",
+      "description": "Cloud-persisted active paid subscription granted by admin UTR approval or verified gateway.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "plan": { "type": "string", "enum": ["weekly_99", "monthly_199"] },
+        "amountInr": { "type": "integer" },
+        "paymentRef": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "verifiedBy": { "type": "string", "enum": ["razorpay_api", "admin_utr_approved"] },
+        "activatedAt": { "type": "string", "maxLength": 50 },
+        "expiresAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "plan", "amountInr", "paymentRef", "verifiedBy", "activatedAt", "expiresAt", "updatedAt"]
+    },
+    "PaymentUtrRequest": {
+      "title": "UPI UTR Verification Request",
+      "description": "User-submitted 12-digit UPI UTR awaiting admin verification.",
+      "type": "object",
+      "properties": {
+        "utr": { "type": "string", "minLength": 12, "maxLength": 12, "pattern": "^\\d{12}$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "plan": { "type": "string", "enum": ["weekly_99", "monthly_199"] },
+        "amountInr": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "note": { "type": "string", "maxLength": 300 },
+        "submittedAt": { "type": "string" },
+        "reviewedAt": { "type": "string", "maxLength": 50 },
+        "reviewedBy": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["utr", "uid", "email", "plan", "amountInr", "status", "submittedAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -84,6 +122,14 @@
     "/users/{userId}/leads/{leadId}": {
       "schema": { "$ref": "#/entities/SavedLead" },
       "description": "User saved prospect CRM status and enrichment notes."
+    },
+    "/subscriptions/{userId}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "Authoritative cloud-persisted paid subscriptions readable by owner/admin and writable only by admin."
+    },
+    "/payment_requests/{utr}": {
+      "schema": { "$ref": "#/entities/PaymentUtrRequest" },
+      "description": "Submitted 12-digit UPI UTR requests readable by owner/admin, creatable as pending by verified users, and approvable/rejectable only by admin."
     }
   }
 }

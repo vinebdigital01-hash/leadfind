@@ -21,11 +21,22 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedSignedIn() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedSignedIn()
+        && (
+          request.auth.token.email == 'vinebdigital01@gmail.com'
+          || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
+    }
+
     function isVerifiedOwner(userId) {
-      return isSignedIn()
+      return isVerifiedSignedIn()
         && isValidId(userId)
-        && request.auth.uid == userId
-        && request.auth.token.email_verified == true;
+        && request.auth.uid == userId;
     }
 
     function isValidUserDoc(data, userId) {
@@ -38,6 +49,33 @@ service cloud.firestore {
         && data.plan in ['free', 'weekly_99', 'monthly_199']
         && (!('planExpiresAt' in data) || data.planExpiresAt == null || (data.planExpiresAt is string && data.planExpiresAt.size() <= 50))
         && (!('lastPaymentRef' in data) || data.lastPaymentRef == null || (data.lastPaymentRef is string && data.lastPaymentRef.size() <= 120));
+    }
+
+    function isValidSubscription(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'plan', 'amountInr', 'paymentRef', 'verifiedBy', 'activatedAt', 'expiresAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'plan', 'amountInr', 'paymentRef', 'verifiedBy', 'activatedAt', 'expiresAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 && data.uid == userId
+        && data.email is string && data.email.size() <= 200
+        && data.plan in ['weekly_99', 'monthly_199']
+        && data.amountInr is int && ((data.plan == 'weekly_99' && data.amountInr == 99) || (data.plan == 'monthly_199' && data.amountInr == 199))
+        && data.paymentRef is string && data.paymentRef.size() > 0 && data.paymentRef.size() <= 120
+        && data.verifiedBy in ['razorpay_api', 'admin_utr_approved']
+        && data.activatedAt is string && data.activatedAt.size() > 0 && data.activatedAt.size() <= 50
+        && data.expiresAt is string && data.expiresAt.size() > 0 && data.expiresAt.size() <= 50;
+    }
+
+    function isValidPaymentRequest(data, utrId) {
+      return data.keys().hasAll(['utr', 'uid', 'email', 'plan', 'amountInr', 'status', 'submittedAt', 'updatedAt'])
+        && data.keys().hasOnly(['utr', 'uid', 'email', 'plan', 'amountInr', 'status', 'note', 'submittedAt', 'reviewedAt', 'reviewedBy', 'updatedAt'])
+        && data.utr is string && data.utr.size() == 12 && data.utr.matches('^\\d{12}$') && data.utr == utrId
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 200
+        && data.plan in ['weekly_99', 'monthly_199']
+        && data.amountInr is int && ((data.plan == 'weekly_99' && data.amountInr == 99) || (data.plan == 'monthly_199' && data.amountInr == 199))
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 300))
+        && (!('reviewedAt' in data) || data.reviewedAt == null || (data.reviewedAt is string && data.reviewedAt.size() <= 50))
+        && (!('reviewedBy' in data) || data.reviewedBy == null || (data.reviewedBy is string && data.reviewedBy.size() <= 200));
     }
 
     function isValidAgencySettings(data, userId) {
@@ -71,6 +109,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerUid', 'id', 'name', 'category', 'formattedAddress', 'shortAddress',
           'lat', 'lng', 'isServiceAreaOnly', 'businessStatus', 'websiteUri',
+          'websiteType', 'socialWebsitePlatform',
           'nationalPhone', 'internationalPhone', 'rating', 'userRatingCount',
           'hasOpeningHours', 'photosCount', 'googleMapsUri', 'hasWebsite',
           'opportunityTier', 'opportunityLabel', 'discoveredAt',
@@ -84,6 +123,8 @@ service cloud.firestore {
         && data.name is string && data.name.size() > 0 && data.name.size() <= 200
         && data.status in ['new', 'shortlisted', 'pitched', 'replied', 'booked']
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
+        && (!('websiteType' in data) || data.websiteType == null || data.websiteType in ['official', 'social_only', 'none'])
+        && (!('socialWebsitePlatform' in data) || data.socialWebsitePlatform == null || (data.socialWebsitePlatform is string && data.socialWebsitePlatform.size() <= 60))
         && (!('discoveredEmail' in data) || data.discoveredEmail == null || (data.discoveredEmail is string && data.discoveredEmail.size() <= 200))
         && (!('ownerName' in data) || data.ownerName == null || (data.ownerName is string && data.ownerName.size() <= 120))
         && (!('ownerEmail' in data) || data.ownerEmail == null || (data.ownerEmail is string && data.ownerEmail.size() <= 200))
@@ -101,6 +142,55 @@ service cloud.firestore {
         && (!('googleMapsUri' in data) || data.googleMapsUri == null || (data.googleMapsUri is string && data.googleMapsUri.size() <= 500))
         && (!('opportunityTier' in data) || data.opportunityTier in ['prime_web', 'profile_gap', 'complete'])
         && (!('opportunityLabel' in data) || (data.opportunityLabel is string && data.opportunityLabel.size() <= 100));
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isVerifiedOwner(adminUid);
+      allow list: if false;
+      allow write: if false;
+    }
+
+    match /subscriptions/{userId} {
+      allow get: if isAdmin() || isVerifiedOwner(userId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(userId)
+        && isValidSubscription(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(userId)
+        && isValidSubscription(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /payment_requests/{utr} {
+      allow get: if isAdmin() || (isVerifiedSignedIn() && isValidId(utr) && resource.data.uid == request.auth.uid);
+      allow list: if isAdmin() || (isVerifiedSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isVerifiedSignedIn()
+        && isValidId(utr)
+        && isValidPaymentRequest(incoming(), utr)
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().status == 'pending'
+        && !('note' in incoming())
+        && !('reviewedAt' in incoming())
+        && !('reviewedBy' in incoming())
+        && incoming().submittedAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(utr)
+        && isValidPaymentRequest(incoming(), utr)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedAt', 'reviewedBy', 'note', 'updatedAt'])
+        && incoming().utr == existing().utr
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().plan == existing().plan
+        && incoming().amountInr == existing().amountInr
+        && incoming().submittedAt == existing().submittedAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(utr);
     }
 
     match /users/{userId} {
