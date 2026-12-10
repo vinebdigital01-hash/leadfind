@@ -15,6 +15,7 @@ import {
   HoursFilter,
   PhoneFilter,
   PipelineFilter,
+  PreScanLeadTarget,
   RatingRangeFilter,
   ReviewRangeFilter,
   SearchFiltersState,
@@ -25,6 +26,7 @@ import {
 import {
   countActiveAuditFilters,
   countActiveSearchFilters,
+  PRE_SCAN_TARGET_OPTIONS,
   SEARCH_PRESETS,
 } from '../utils/leadAudit';
 import {
@@ -172,6 +174,24 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
     onChangeSearchFilters({ priceLevels: next });
   };
 
+  const activeTargetCriteria = hasUnlimitedPlan
+    ? searchFilters.targetCriteria ?? []
+    : [];
+
+  const handleTogglePreScanTarget = (target: PreScanLeadTarget) => {
+    if (!hasUnlimitedPlan) {
+      onRequireUpgrade(
+        'Pre-scan lead targeting (No Website, No Phone Number, No Email) lets Pro users pull only matching prospects directly during the scan. Upgrade to unlock.'
+      );
+      return;
+    }
+    const exists = activeTargetCriteria.includes(target);
+    const next = exists
+      ? activeTargetCriteria.filter((t) => t !== target)
+      : [...activeTargetCriteria, target];
+    onChangeSearchFilters({ targetCriteria: next });
+  };
+
   return (
     <div className="space-y-3">
       {/* API Search Bar & Collapsible Search Precision Controls */}
@@ -307,29 +327,131 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
             </div>
           </form>
 
-          {/* Multi-Engine Discovery Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-slate-600">
-            <label
-              className="inline-flex items-center gap-2 cursor-pointer select-none"
-              title="Also query Bing Maps, OpenStreetMap, DuckDuckGo & Google Web Search alongside Google Maps Places"
-            >
-              <input
-                type="checkbox"
-                checked={searchFilters.includeMultiSearchEngines}
-                onChange={(e) =>
-                  onChangeSearchFilters({
-                    includeMultiSearchEngines: e.target.checked,
-                  })
-                }
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-              />
-              <span className="font-medium text-slate-700">
-                Include Bing Maps &amp; All Search Engines
-              </span>
-              <span className="text-[11px] text-slate-400 hidden sm:inline">
-                (Google Maps + Bing Maps + DuckDuckGo + Google Web)
-              </span>
-            </label>
+          {/* Pre-Scan Lead Target Selector (Paid Feature) + Multi-Engine Discovery Bar */}
+          <div className="pt-2 border-t border-slate-100 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-700 whitespace-nowrap">
+                  Lead Target (Before Scan):
+                </span>
+                <div
+                  className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-lg"
+                  role="group"
+                  aria-label="Pre-scan lead target filter"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onChangeSearchFilters({ targetCriteria: [] })}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      activeTargetCriteria.length === 0
+                        ? 'bg-white text-slate-900 shadow-sm font-semibold'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    All Businesses
+                  </button>
+
+                  {PRE_SCAN_TARGET_OPTIONS.map((opt) => {
+                    const isSelected = activeTargetCriteria.includes(opt.id);
+                    const locked = !hasUnlimitedPlan;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={
+                          locked
+                            ? 'Pro plan feature: fetch only businesses matching this criterion during the scan'
+                            : opt.hint
+                        }
+                        onClick={() => handleTogglePreScanTarget(opt.id)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-600 text-white shadow-sm font-semibold'
+                            : locked
+                              ? 'text-slate-500 hover:text-slate-800 hover:bg-white/70'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                        }`}
+                      >
+                        {locked && (
+                          <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                        )}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {hasUnlimitedPlan && activeTargetCriteria.length > 1 && (
+                  <div
+                    className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg text-[11px]"
+                    role="group"
+                    aria-label="Multiple target matching mode"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeSearchFilters({ targetMatchMode: 'any' })
+                      }
+                      title="Return businesses matching at least one selected gap (OR)"
+                      className={`px-2 py-1 rounded-md font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                        searchFilters.targetMatchMode !== 'all'
+                          ? 'bg-white text-slate-900 shadow-sm font-semibold'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Match Any (OR)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeSearchFilters({ targetMatchMode: 'all' })
+                      }
+                      title="Return businesses missing ALL selected items together (AND)"
+                      className={`px-2 py-1 rounded-md font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                        searchFilters.targetMatchMode === 'all'
+                          ? 'bg-white text-slate-900 shadow-sm font-semibold'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Match All (AND)
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {isEnrichingSocials &&
+                hasUnlimitedPlan &&
+                activeTargetCriteria.includes('no_email') && (
+                  <span className="text-[11px] font-medium text-blue-700 whitespace-nowrap">
+                    Filtering out businesses with discovered emails...
+                  </span>
+                )}
+            </div>
+
+            {/* Multi-Engine Discovery Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <label
+                className="inline-flex items-center gap-2 cursor-pointer select-none"
+                title="Also query Bing Maps, OpenStreetMap, DuckDuckGo & Google Web Search alongside Google Maps Places"
+              >
+                <input
+                  type="checkbox"
+                  checked={searchFilters.includeMultiSearchEngines}
+                  onChange={(e) =>
+                    onChangeSearchFilters({
+                      includeMultiSearchEngines: e.target.checked,
+                    })
+                  }
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                <span className="font-medium text-slate-700">
+                  Include Bing Maps &amp; All Search Engines
+                </span>
+                <span className="text-[11px] text-slate-400 hidden sm:inline">
+                  (Google Maps + Bing Maps + DuckDuckGo + Google Web)
+                </span>
+              </label>
+            </div>
           </div>
 
           {/* Expandable Google Places API Search Parameters */}

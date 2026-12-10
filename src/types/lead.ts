@@ -86,6 +86,9 @@ export interface SocialEnrichmentState {
   searchSources?: SearchSourceLink[];
 }
 
+export type PreScanLeadTarget = 'no_website' | 'no_phone' | 'no_email';
+export type TargetMatchMode = 'any' | 'all';
+
 export interface SearchFiltersState {
   radiusMeters: number;
   minRating: number | null;
@@ -96,6 +99,8 @@ export interface SearchFiltersState {
   includeServiceArea: boolean;
   appendResults: boolean;
   includeMultiSearchEngines: boolean;
+  targetCriteria: PreScanLeadTarget[];
+  targetMatchMode: TargetMatchMode;
 }
 
 export interface AuditFiltersState {

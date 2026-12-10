@@ -51,10 +51,12 @@ import {
   LeadInteractionType,
   LeadNotesState,
   LeadStatus,
+  PreScanLeadTarget,
   RedditLeadPost,
   SearchFiltersState,
   SearchPreset,
   SocialPlatformId,
+  TargetMatchMode,
 } from './types/lead';
 import {
   applyAuditFilters,
@@ -66,7 +68,9 @@ import {
   enrichLeadWebsiteSocials,
   exportLeadsToCsv,
   isQuotaError,
+  matchesPreScanTargetCriteria,
   mergeMultiEngineLeads,
+  PRE_SCAN_TARGET_OPTIONS,
   SEARCH_PRESETS,
   searchMultiEngineBusinesses,
 } from './utils/leadAudit';
@@ -335,6 +339,11 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       }
 
       const activeSearch = options.filtersOverride ?? searchFilters;
+      const activeTargets: PreScanLeadTarget[] = hasUnlimitedPlan
+        ? activeSearch.targetCriteria ?? []
+        : [];
+      const activeMatchMode: TargetMatchMode =
+        activeSearch.targetMatchMode ?? 'any';
       const trimmedQuery = options.query.trim() || 'local business';
       const fullQuery =
         !options.bounds && options.locationLabel?.trim()
@@ -401,6 +410,10 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               textQuery: fullQuery,
               maxResultCount: targetResultLimit,
             };
+            if (activeTargets.length > 0) {
+              proxyBody.targetCriteria = activeTargets;
+              proxyBody.targetMatchMode = activeMatchMode;
+            }
             if (options.includedType) {
               proxyBody.includedType = options.includedType;
             }
@@ -448,7 +461,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
             });
             if (res.ok) {
               const data = await res.json();
-              if (Array.isArray(data.places) && data.places.length > 0) {
+              if (Array.isArray(data.places)) {
                 return { places: data.places };
               }
             }
@@ -470,6 +483,8 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               lat: biasCenter.lat,
               lng: biasCenter.lng,
               maxResultCount: targetResultLimit,
+              targetCriteria: activeTargets.length > 0 ? activeTargets : undefined,
+              targetMatchMode: activeTargets.length > 0 ? activeMatchMode : undefined,
             })
           : Promise.resolve<BusinessLead[]>([]);
 
@@ -489,10 +504,16 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         const audited = googlePlaces
           .map(auditPlaceToLead)
           .filter((item: BusinessLead | null): item is BusinessLead => item !== null)
-          .slice(0, hasUnlimitedPlan ? 40 : 10);
+          .filter((lead: BusinessLead) =>
+            matchesPreScanTargetCriteria(lead, activeTargets, activeMatchMode)
+          )
+          .slice(0, hasUnlimitedPlan ? 50 : 10);
 
-        const multiLeads =
-          multiSettled.status === 'fulfilled' ? multiSettled.value : [];
+        const multiLeads = (
+          multiSettled.status === 'fulfilled' ? multiSettled.value : []
+        ).filter((lead) =>
+          matchesPreScanTargetCriteria(lead, activeTargets, activeMatchMode)
+        );
 
         const combinedLeads = mergeMultiEngineLeads(audited, multiLeads).slice(
           0,
@@ -501,9 +522,21 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
 
         if (combinedLeads.length === 0) {
           setHotLeadBanner(null);
-          setNoGmbNotice(
-            `No listings matched "${fullQuery}" across Google Maps, Bing Maps, or Web Search. If you searched for a specific business, it likely does not have a Google Business Profile yet, making it a prime prospect to pitch GMB Creation & Verification.`
-          );
+          if (activeTargets.length > 0) {
+            const targetLabels = activeTargets
+              .map(
+                (t) =>
+                  PRE_SCAN_TARGET_OPTIONS.find((opt) => opt.id === t)?.label ?? t
+              )
+              .join(activeMatchMode === 'all' ? ' + ' : ' or ');
+            setNoGmbNotice(
+              `Scanned "${fullQuery}" across Google Maps, Bing Maps & Web Search, but no businesses matched your pre-scan target (${targetLabels}). Try expanding the search radius or switching to All Businesses.`
+            );
+          } else {
+            setNoGmbNotice(
+              `No listings matched "${fullQuery}" across Google Maps, Bing Maps, or Web Search. If you searched for a specific business, it likely does not have a Google Business Profile yet, making it a prime prospect to pitch GMB Creation & Verification.`
+            );
+          }
         } else {
           if (audited.length === 0 && multiLeads.length > 0) {
             setNoGmbNotice(
@@ -583,6 +616,8 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         );
         if (targetsToEnrich.length > 0) {
           const runSeq = ++searchRunSeqRef.current;
+          const runTargets = activeTargets;
+          const runMatchMode = activeMatchMode;
           void (async () => {
             setIsEnrichingSocials(true);
             try {
@@ -605,6 +640,27 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                       enrichment.email ||
                       enrichment.emails[0] ||
                       null;
+                    const updatedLead: BusinessLead = {
+                      ...lead,
+                      socialEnrichment: enrichment,
+                    };
+                    const stillMatchesTarget =
+                      !runTargets.includes('no_email') ||
+                      matchesPreScanTargetCriteria(
+                        updatedLead,
+                        runTargets,
+                        runMatchMode
+                      );
+
+                    if (!stillMatchesTarget) {
+                      setLeads((prev) => prev.filter((l) => l.id !== lead.id));
+                      setSelectedLeadId((cur) => (cur === lead.id ? null : cur));
+                      setHotLeadBanner((cur) =>
+                        cur && cur.topLead.id === lead.id ? null : cur
+                      );
+                      return;
+                    }
+
                     setLeads((prev) =>
                       prev.map((l) =>
                         l.id === lead.id ? { ...l, socialEnrichment: enrichment } : l

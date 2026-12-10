@@ -3874,6 +3874,63 @@ export function createApiApp(): express.Express {
     }
   });
 
+  const SOCIAL_ONLY_HOSTS = [
+    'instagram.com',
+    'instagr.am',
+    'facebook.com',
+    'fb.com',
+    'fb.me',
+    'linktr.ee',
+    'bio.link',
+    'beacons.ai',
+    'linkin.bio',
+    'taplink.cc',
+    'campsite.bio',
+    'wa.me',
+    'api.whatsapp.com',
+    'chat.whatsapp.com',
+    'whatsapp.com',
+    'youtube.com',
+    'youtu.be',
+    'linkedin.com',
+    'x.com',
+    'twitter.com',
+    'justdial.com',
+    'indiamart.com',
+    'sulekha.com',
+    'yelp.com',
+  ];
+
+  type PreScanTargetServer = 'no_website' | 'no_phone' | 'no_email';
+
+  const isOfficialWebsiteUrl = (url?: string | null): boolean => {
+    if (!url || !url.trim()) return false;
+    try {
+      const normalized = url.trim().startsWith('http') ? url.trim() : `https://${url.trim()}`;
+      const parsed = new URL(normalized);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      if (SOCIAL_ONLY_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const sanitizePreScanTargets = (raw: unknown): PreScanTargetServer[] => {
+    if (!Array.isArray(raw)) return [];
+    const allowed = new Set<PreScanTargetServer>(['no_website', 'no_phone', 'no_email']);
+    const out: PreScanTargetServer[] = [];
+    for (const item of raw) {
+      if (typeof item === 'string' && allowed.has(item as PreScanTargetServer)) {
+        const typed = item as PreScanTargetServer;
+        if (!out.includes(typed)) out.push(typed);
+      }
+    }
+    return out;
+  };
+
   app.post('/api/places/search-text', async (req: Request, res: Response) => {
     try {
       const verifiedUser = await verifyFirebaseBearerToken(req);
@@ -3881,7 +3938,18 @@ export function createApiApp(): express.Express {
         res.status(401).json({ error: 'Sign in with Google required for business scan.' });
         return;
       }
-      const { searchToken, textQuery, locationBias, locationRestriction, includedType, minRating, openNow, maxResultCount } = (req.body || {}) as {
+      const {
+        searchToken,
+        textQuery,
+        locationBias,
+        locationRestriction,
+        includedType,
+        minRating,
+        openNow,
+        maxResultCount,
+        targetCriteria,
+        targetMatchMode,
+      } = (req.body || {}) as {
         searchToken?: string;
         textQuery?: string;
         locationBias?: unknown;
@@ -3890,6 +3958,8 @@ export function createApiApp(): express.Express {
         minRating?: number;
         openNow?: boolean;
         maxResultCount?: number;
+        targetCriteria?: unknown;
+        targetMatchMode?: string;
       };
       const uid = verifiedUser.uid;
       const isPaidUser = Boolean(await getActiveSubscriptionAsync(uid, verifiedUser.idToken));
@@ -3903,11 +3973,17 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      const activeTargets = isPaidUser ? sanitizePreScanTargets(targetCriteria) : [];
+      const matchMode: 'any' | 'all' = targetMatchMode === 'all' ? 'all' : 'any';
+
       const requestedMax = Math.max(1, Number(maxResultCount) || 10);
       const maxCap = isPaidUser ? 60 : 10;
       const targetTotal = Math.min(requestedMax, maxCap);
-      const pageSize = Math.min(targetTotal, 20);
-      const maxPages = isPaidUser ? Math.ceil(targetTotal / 20) : 1;
+      // When paid pre-scan targeting is active, fetch all 3 Google Places pages (60 candidates)
+      // so filtering out businesses that already have websites/phones still leaves a full batch.
+      const fetchPoolSize = isPaidUser && activeTargets.length > 0 ? 60 : targetTotal;
+      const pageSize = Math.min(fetchPoolSize, 20);
+      const maxPages = isPaidUser ? Math.ceil(fetchPoolSize / 20) : 1;
 
       const baseBody: Record<string, unknown> = {
         textQuery: String(textQuery || 'local business').trim().slice(0, 140),
@@ -3927,7 +4003,7 @@ export function createApiApp(): express.Express {
       const seenPlaceIds = new Set<string>();
       let nextPageToken: string | undefined;
 
-      for (let page = 0; page < maxPages && allPlaces.length < targetTotal; page++) {
+      for (let page = 0; page < maxPages && allPlaces.length < fetchPoolSize; page++) {
         const reqBody = nextPageToken ? { ...baseBody, pageToken: nextPageToken } : baseBody;
         const response = await fetch('https://places.googleapis.com/v1/places:searchText', {
           method: 'POST',
@@ -3960,7 +4036,46 @@ export function createApiApp(): express.Express {
         if (!nextPageToken || batch.length === 0) break;
       }
 
-      res.json({ places: allPlaces.slice(0, targetTotal) });
+      const filteredPlaces =
+        activeTargets.length === 0
+          ? allPlaces
+          : allPlaces.filter((place) => {
+              const websiteUri =
+                typeof place.websiteUri === 'string' ? place.websiteUri : null;
+              const natPhone =
+                typeof place.nationalPhoneNumber === 'string'
+                  ? place.nationalPhoneNumber.trim()
+                  : '';
+              const intlPhone =
+                typeof place.internationalPhoneNumber === 'string'
+                  ? place.internationalPhoneNumber.trim()
+                  : '';
+              const hasPhone = Boolean(natPhone || intlPhone);
+              const hasOfficialSite = isOfficialWebsiteUrl(websiteUri);
+
+              if (matchMode === 'all') {
+                if (activeTargets.includes('no_website') && hasOfficialSite) {
+                  return false;
+                }
+                if (activeTargets.includes('no_phone') && hasPhone) {
+                  return false;
+                }
+                return true;
+              }
+
+              // For OR matching including no_email, keep candidates until enrichment checks public emails
+              if (activeTargets.includes('no_email')) {
+                return true;
+              }
+
+              return activeTargets.some((target) => {
+                if (target === 'no_website') return !hasOfficialSite;
+                if (target === 'no_phone') return !hasPhone;
+                return true;
+              });
+            });
+
+      res.json({ places: filteredPlaces.slice(0, targetTotal) });
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }
@@ -3973,7 +4088,17 @@ export function createApiApp(): express.Express {
       res.status(401).json({ ok: false, error: 'Sign in with Google required to run a search.' });
       return;
     }
-    const { searchToken, query, locationLabel, lat, lng, tzOffsetMinutes, maxResultCount } = req.body as {
+    const {
+      searchToken,
+      query,
+      locationLabel,
+      lat,
+      lng,
+      tzOffsetMinutes,
+      maxResultCount,
+      targetCriteria,
+      targetMatchMode,
+    } = req.body as {
       searchToken?: string;
       query?: string;
       locationLabel?: string;
@@ -3981,9 +4106,13 @@ export function createApiApp(): express.Express {
       lng?: number | null;
       tzOffsetMinutes?: number;
       maxResultCount?: number;
+      targetCriteria?: unknown;
+      targetMatchMode?: string;
     };
     const resolvedUid = verifiedUser.uid;
     const isPaidUser = Boolean(await getActiveSubscriptionAsync(resolvedUid, verifiedUser.idToken));
+    const activeTargets = isPaidUser ? sanitizePreScanTargets(targetCriteria) : [];
+    const matchMode: 'any' | 'all' = targetMatchMode === 'all' ? 'all' : 'any';
     const targetMaxLeads = isPaidUser
       ? Math.min(Math.max(10, Number(maxResultCount) || 40), 40)
       : 10;
@@ -4054,8 +4183,18 @@ export function createApiApp(): express.Express {
       if (!ai || Date.now() < googleSearchCooldownUntil) return;
       try {
         const geminiCount = isPaidUser ? 20 : 8;
+        const targetDescriptions: Record<PreScanTargetServer, string> = {
+          no_website: 'businesses that have NO official website (missing website or only Instagram/Facebook/Justdial)',
+          no_phone: 'businesses that have NO public phone number listed',
+          no_email: 'businesses that have NO public contact email listed',
+        };
+        const targetGuidance =
+          activeTargets.length > 0
+            ? `TARGETING PRIORITY (${matchMode === 'all' ? 'MUST satisfy ALL' : 'match ANY of these'}): Focus specifically on ${activeTargets.map((t) => targetDescriptions[t]).join(matchMode === 'all' ? ' AND ' : ' OR ')}.\n`
+            : '';
         const prompt =
           `Search across Bing Maps, Google Web Search, YellowPages, Justdial, Yelp, and local business directories for up to ${geminiCount} real "${trimmedQuery}" businesses in "${trimmedLoc || 'nearby area'}".\n` +
+          targetGuidance +
           `Focus especially on finding local businesses, their owners/founders if listed, public contact emails, phone numbers, addresses, and whether they have an official website or not.\n` +
           `Return ONLY a JSON array of objects:\n` +
           `[\n` +
@@ -4200,7 +4339,7 @@ export function createApiApp(): express.Express {
     const baseLat = typeof lat === 'number' ? lat : null;
     const baseLng = typeof lng === 'number' ? lng : null;
 
-    const leads = collected.slice(0, targetMaxLeads).map((item, idx) => {
+    const mappedLeads = collected.map((item, idx) => {
       const safeSlug = item.name
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
@@ -4262,10 +4401,30 @@ export function createApiApp(): express.Express {
       };
     });
 
+    const filteredLeads =
+      activeTargets.length === 0
+        ? mappedLeads
+        : mappedLeads.filter((lead) => {
+            const hasOfficialSite = isOfficialWebsiteUrl(lead.websiteUri);
+            const hasPhone = Boolean(lead.phone && lead.phone.trim());
+            const hasEmail = Boolean(
+              lead.ownerEmail || (lead.emails && lead.emails.length > 0)
+            );
+            const check = (t: PreScanTargetServer): boolean => {
+              if (t === 'no_website') return !hasOfficialSite;
+              if (t === 'no_phone') return !hasPhone;
+              if (t === 'no_email') return !hasEmail;
+              return true;
+            };
+            return matchMode === 'all'
+              ? activeTargets.every(check)
+              : activeTargets.some(check);
+          });
+
     res.json({
       ok: true,
       searchGroundingLimited,
-      leads,
+      leads: filteredLeads.slice(0, targetMaxLeads),
     });
   });
 

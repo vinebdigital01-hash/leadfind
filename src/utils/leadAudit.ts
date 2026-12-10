@@ -7,10 +7,12 @@ import {
   LeadNotesState,
   PitchChannel,
   PitchServiceFocus,
+  PreScanLeadTarget,
   SearchFiltersState,
   SearchPreset,
   SearchSourceLink,
   SocialEnrichmentState,
+  TargetMatchMode,
   WebsiteType,
 } from '../types/lead';
 import { auth } from '../firebase';
@@ -126,6 +128,52 @@ export const AGENCY_PITCH_SERVICES: {
   },
 ];
 
+export const PRE_SCAN_TARGET_OPTIONS: {
+  id: PreScanLeadTarget;
+  label: string;
+  hint: string;
+}[] = [
+  {
+    id: 'no_website',
+    label: 'No Website',
+    hint: 'Only businesses missing an official website (includes social-only links)',
+  },
+  {
+    id: 'no_phone',
+    label: 'No Phone Number',
+    hint: 'Only businesses without a public phone number',
+  },
+  {
+    id: 'no_email',
+    label: 'No Email',
+    hint: 'Only businesses without a publicly discovered email address',
+  },
+];
+
+export function matchesPreScanTargetCriteria(
+  lead: BusinessLead,
+  criteria: PreScanLeadTarget[] | undefined,
+  matchMode: TargetMatchMode = 'any'
+): boolean {
+  if (!criteria || criteria.length === 0) return true;
+
+  const hasPhone = Boolean(lead.nationalPhone || lead.internationalPhone);
+  const hasEmail = Boolean(
+    lead.socialEnrichment?.ownerEmail ||
+      lead.socialEnrichment?.email ||
+      (lead.socialEnrichment?.emails && lead.socialEnrichment.emails.length > 0)
+  );
+
+  const check = (criterion: PreScanLeadTarget): boolean => {
+    if (criterion === 'no_website') return !lead.hasWebsite;
+    if (criterion === 'no_phone') return !hasPhone;
+    if (criterion === 'no_email') return !hasEmail;
+    return true;
+  };
+
+  return matchMode === 'all' ? criteria.every(check) : criteria.some(check);
+}
+
 export const DEFAULT_SEARCH_FILTERS: SearchFiltersState = {
   radiusMeters: 10000,
   minRating: null,
@@ -136,6 +184,8 @@ export const DEFAULT_SEARCH_FILTERS: SearchFiltersState = {
   includeServiceArea: false,
   appendResults: false,
   includeMultiSearchEngines: true,
+  targetCriteria: [],
+  targetMatchMode: 'any',
 };
 
 export const DEFAULT_AUDIT_FILTERS: AuditFiltersState = {
@@ -524,6 +574,8 @@ export async function searchMultiEngineBusinesses(params: {
   lat?: number | null;
   lng?: number | null;
   maxResultCount?: number;
+  targetCriteria?: PreScanLeadTarget[];
+  targetMatchMode?: TargetMatchMode;
 }): Promise<BusinessLead[]> {
   try {
     const idToken = await auth.currentUser?.getIdToken();
