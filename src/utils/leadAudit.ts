@@ -495,6 +495,30 @@ export async function enrichLeadWebsiteSocials(params: {
         tzOffsetMinutes: new Date().getTimezoneOffset(),
       }),
     });
+    if (res.status === 429) {
+      return {
+        status: 'done',
+        rateLimited: true,
+        websiteReachable: false,
+        ownerName: null,
+        ownerRole: null,
+        ownerEmail: null,
+        discoveredWebsite: null,
+        discoveredPhotoUri: null,
+        linkedinCompanyUrl: null,
+        linkedinProfiles: [],
+        email: null,
+        emails: [],
+        socials: {
+          instagram: null,
+          facebook: null,
+          linkedin: null,
+          youtube: null,
+          x: null,
+        },
+        searchSources: [],
+      };
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }

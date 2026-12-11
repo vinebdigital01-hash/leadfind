@@ -1275,6 +1275,25 @@ const SEARCH_RATE_LIMIT_FILE = path.join(DATA_DIR, 'search_rate_limits.json');
 const FREE_DAILY_SEARCH_LIMIT = 3;
 const FREE_DAILY_IP_SEARCH_LIMIT = 9;
 const SEARCH_HOURLY_LIMIT = 10;
+const PAID_SEARCH_COOLDOWN_MS = 4 * 1000;
+const PAID_SEARCH_PER_MINUTE_LIMIT = 6;
+const PAID_SEARCH_IP_PER_MINUTE_LIMIT = 10;
+const PAID_SEARCH_HOURLY_LIMIT = 30;
+const PAID_SEARCH_IP_HOURLY_LIMIT = 50;
+const PAID_SEARCH_DAILY_LIMIT = 100;
+const PAID_ENRICH_PER_MINUTE_LIMIT = 45;
+const PAID_ENRICH_HOURLY_LIMIT = 250;
+const PAID_ENRICH_IP_HOURLY_LIMIT = 350;
+const PAID_ENRICH_DAILY_LIMIT = 800;
+const PAID_AI_SUMMARY_PER_MINUTE_LIMIT = 8;
+const PAID_AI_SUMMARY_HOURLY_LIMIT = 50;
+const PAID_AI_SUMMARY_IP_HOURLY_LIMIT = 80;
+const PAID_AI_SUMMARY_DAILY_LIMIT = 150;
+const PAID_OUTREACH_PER_MINUTE_LIMIT = 12;
+const PAID_OUTREACH_HOURLY_LIMIT = 100;
+const PAID_OUTREACH_IP_HOURLY_LIMIT = 150;
+const PAID_OUTREACH_DAILY_LIMIT = 300;
+const MINUTE_MS = 60 * 1000;
 const SEARCH_WINDOW_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MIN_DAILY_RESET_INTERVAL_MS = 12 * 60 * 60 * 1000;
@@ -1282,21 +1301,66 @@ const memoryJsonStores = new Map<string, Record<string, unknown>>();
 const consumedSearchNonces = new Set<string>();
 const burstLimiterMap = new Map<string, { windowStart: number; count: number }>();
 
-function checkBurstLimit(key: string, maxRequests: number, windowMs: number): boolean {
+function checkBurstLimitWithRetry(
+  key: string,
+  maxRequests: number,
+  windowMs: number
+): { allowed: boolean; retryAfterSeconds: number; remaining: number } {
   const now = Date.now();
   const current = burstLimiterMap.get(key);
   if (!current || now - current.windowStart >= windowMs) {
-    if (burstLimiterMap.size > 4000) {
+    if (burstLimiterMap.size > 6000) {
       burstLimiterMap.clear();
     }
     burstLimiterMap.set(key, { windowStart: now, count: 1 });
-    return true;
+    return { allowed: true, retryAfterSeconds: 0, remaining: Math.max(0, maxRequests - 1) };
   }
   if (current.count >= maxRequests) {
-    return false;
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((current.windowStart + windowMs - now) / 1000)
+    );
+    return { allowed: false, retryAfterSeconds, remaining: 0 };
   }
   current.count += 1;
-  return true;
+  return {
+    allowed: true,
+    retryAfterSeconds: 0,
+    remaining: Math.max(0, maxRequests - current.count),
+  };
+}
+
+function checkBurstLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  return checkBurstLimitWithRetry(key, maxRequests, windowMs).allowed;
+}
+
+function enforceMultiWindowLimit(
+  checks: { key: string; max: number; windowMs: number; label: string }[]
+): { allowed: boolean; retryAfterSeconds: number; label?: string } {
+  const now = Date.now();
+  // Peek first so a rejection on a longer window does not unfairly increment shorter windows
+  for (const c of checks) {
+    const current = burstLimiterMap.get(c.key);
+    if (current && now - current.windowStart < c.windowMs && current.count >= c.max) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((current.windowStart + c.windowMs - now) / 1000)
+      );
+      return { allowed: false, retryAfterSeconds, label: c.label };
+    }
+  }
+  for (const c of checks) {
+    checkBurstLimitWithRetry(c.key, c.max, c.windowMs);
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+function formatRetryWait(seconds: number): string {
+  if (seconds <= 60) return `${Math.max(1, seconds)}s`;
+  const mins = Math.ceil(seconds / 60);
+  if (mins < 60) return `${mins} min`;
+  const hrs = Math.ceil(mins / 60);
+  return `${hrs} hr`;
 }
 
 let FIREBASE_WEB_API_KEY =
@@ -1362,6 +1426,8 @@ function isAdminEmail(email?: string | null): boolean {
 interface VerifiedFirebaseUser {
   uid: string;
   email: string;
+  rawEmail: string;
+  displayName?: string;
   emailVerified: boolean;
   idToken: string;
 }
@@ -1381,13 +1447,22 @@ async function verifyFirebaseBearerToken(req: Request): Promise<VerifiedFirebase
     );
     if (!r.ok) return null;
     const data = (await r.json()) as {
-      users?: { localId?: string; email?: string; emailVerified?: boolean; disabled?: boolean }[];
+      users?: {
+        localId?: string;
+        email?: string;
+        displayName?: string;
+        emailVerified?: boolean;
+        disabled?: boolean;
+      }[];
     };
     const u = data.users?.[0];
     if (!u?.localId || u.disabled || !u.emailVerified) return null;
+    const rawEmail = (u.email || '').trim();
     return {
       uid: u.localId,
-      email: (u.email || '').trim().toLowerCase(),
+      email: rawEmail.toLowerCase(),
+      rawEmail,
+      displayName: typeof u.displayName === 'string' ? u.displayName.trim() : undefined,
       emailVerified: Boolean(u.emailVerified),
       idToken: token,
     };
@@ -1506,17 +1581,26 @@ function decodeFsDocToMap(doc: FsDocument): Record<string, unknown> {
   return out;
 }
 
+function formatFsErrorText(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 400);
+}
+
 async function fsFetch(
   url: string,
   idToken: string,
   init: RequestInit = {}
 ): Promise<globalThis.Response> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${idToken}`,
+  };
+  if (init.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
   return fetch(url, {
     ...init,
     headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-      ...(init.headers || {}),
+      ...headers,
+      ...((init.headers as Record<string, string>) || {}),
     },
   });
 }
@@ -1672,12 +1756,10 @@ async function getActiveSubscriptionAsync(
 async function saveSubscriptionToFirestore(
   record: ServerSubscriptionRecord,
   idToken: string
-): Promise<boolean> {
-  const store = readSubscriptions();
-  store[record.uid] = record;
-  writeSubscriptions(store);
-
-  if (!FIRESTORE_REST_BASE || !idToken) return false;
+): Promise<{ ok: boolean; error?: string }> {
+  if (!FIRESTORE_REST_BASE || !idToken) {
+    return { ok: false, error: 'Firestore database configuration is missing on server.' };
+  }
   try {
     const r = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
       method: 'POST',
@@ -1704,9 +1786,20 @@ async function saveSubscriptionToFirestore(
         ],
       }),
     });
-    return r.ok;
-  } catch {
-    return false;
+    if (!r.ok) {
+      const errText = await r.text().catch(() => '');
+      console.error(
+        `[Firestore] saveSubscriptionToFirestore failed (${r.status}): ${formatFsErrorText(errText)}`
+      );
+      return { ok: false, error: `Firestore rejected subscription write (${r.status}).` };
+    }
+    const store = readSubscriptions();
+    store[record.uid] = record;
+    writeSubscriptions(store);
+    return { ok: true };
+  } catch (err) {
+    console.error('[Firestore] saveSubscriptionToFirestore error:', err);
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error saving subscription.' };
   }
 }
 
@@ -1737,19 +1830,32 @@ async function listActiveSubscriptionsAsync(
   const merged = new Map<string, ServerSubscriptionRecord>();
   if (FIRESTORE_REST_BASE && idToken) {
     try {
-      const r = await fsFetch(`${FIRESTORE_REST_BASE}/subscriptions?pageSize=200`, idToken);
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}:runQuery`, idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'subscriptions' }],
+            limit: 200,
+          },
+        }),
+      });
       if (r.ok) {
-        const data = (await r.json()) as { documents?: FsDocument[] };
-        for (const doc of data.documents ?? []) {
-          const parsed = parseSubscriptionFromFsDoc(doc);
+        const rows = (await r.json()) as { document?: FsDocument }[];
+        for (const row of rows) {
+          if (!row.document) continue;
+          const parsed = parseSubscriptionFromFsDoc(row.document);
           if (isValidUnexpiredSubscription(parsed)) {
             merged.set(parsed.uid, parsed);
           }
         }
         return Array.from(merged.values());
       }
-    } catch {
-      // Fallback to local store
+      const errText = await r.text().catch(() => '');
+      console.error(
+        `[Firestore] listActiveSubscriptionsAsync failed (${r.status}): ${formatFsErrorText(errText)}`
+      );
+    } catch (err) {
+      console.error('[Firestore] listActiveSubscriptionsAsync error:', err);
     }
   }
   for (const sub of Object.values(readSubscriptions())) {
@@ -1789,22 +1895,31 @@ async function listPaymentRequestsAsync(
 ): Promise<PaymentUtrRequest[]> {
   if (FIRESTORE_REST_BASE && idToken) {
     try {
-      const r = await fsFetch(
-        `${FIRESTORE_REST_BASE}/payment_requests?pageSize=200`,
-        idToken
-      );
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}:runQuery`, idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'payment_requests' }],
+            limit: 200,
+          },
+        }),
+      });
       if (r.ok) {
-        const data = (await r.json()) as { documents?: FsDocument[] };
-        const rows = (data.documents ?? [])
-          .map(parsePaymentRequestFromFsDoc)
+        const rows = (await r.json()) as { document?: FsDocument }[];
+        const parsed = rows
+          .map((row) => (row.document ? parsePaymentRequestFromFsDoc(row.document) : null))
           .filter((row): row is PaymentUtrRequest => row !== null);
-        rows.sort(
+        parsed.sort(
           (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
         );
-        return rows;
+        return parsed;
       }
-    } catch {
-      // Fallback to local store
+      const errText = await r.text().catch(() => '');
+      console.error(
+        `[Firestore] listPaymentRequestsAsync failed (${r.status}): ${formatFsErrorText(errText)}`
+      );
+    } catch (err) {
+      console.error('[Firestore] listPaymentRequestsAsync error:', err);
     }
   }
   return Object.values(readPaymentRequests()).sort(
@@ -1915,7 +2030,8 @@ async function updatePaymentRequestStatusInFirestore(
     reviewedBy: string;
     note?: string;
   },
-  idToken: string
+  idToken: string,
+  fallbackEntry?: PaymentUtrRequest
 ): Promise<boolean> {
   const requests = readPaymentRequests();
   if (requests[utr]) {
@@ -1958,9 +2074,335 @@ async function updatePaymentRequestStatusInFirestore(
         ],
       }),
     });
-    return r.ok;
-  } catch {
+    if (r.ok) return true;
+
+    const errText = await r.text().catch(() => '');
+    // If migrating a legacy /tmp-only UTR that wasn't in Firestore yet, create it as admin
+    if ((r.status === 404 || r.status === 400) && fallbackEntry) {
+      const submittedIso = Number.isFinite(new Date(fallbackEntry.submittedAt).getTime())
+        ? new Date(fallbackEntry.submittedAt).toISOString()
+        : new Date().toISOString();
+      const createRes = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/payment_requests/${utr}`,
+                fields: {
+                  utr: { stringValue: fallbackEntry.utr },
+                  uid: { stringValue: fallbackEntry.uid },
+                  email: { stringValue: fallbackEntry.email },
+                  plan: { stringValue: fallbackEntry.plan },
+                  amountInr: { integerValue: String(fallbackEntry.amountInr) },
+                  status: { stringValue: patch.status },
+                  submittedAt: { timestampValue: submittedIso },
+                  reviewedAt: { stringValue: patch.reviewedAt },
+                  reviewedBy: { stringValue: patch.reviewedBy },
+                  ...(patch.note !== undefined ? { note: { stringValue: patch.note } } : {}),
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+      });
+      if (createRes.ok) return true;
+      const createErr = await createRes.text().catch(() => '');
+      console.error(
+        `[Firestore] updatePaymentRequestStatusInFirestore fallback create failed (${createRes.status}): ${formatFsErrorText(createErr)}`
+      );
+      return false;
+    }
+
+    console.error(
+      `[Firestore] updatePaymentRequestStatusInFirestore failed (${r.status}): ${formatFsErrorText(errText)}`
+    );
     return false;
+  } catch (err) {
+    console.error('[Firestore] updatePaymentRequestStatusInFirestore error:', err);
+    return false;
+  }
+}
+
+interface UserQuotaFsState {
+  exists: boolean;
+  freeSearchesUsed: number;
+  freeQuotaResetAtMs: number | null;
+  paidSearchesUsed: number;
+  paidQuotaResetAtMs: number | null;
+}
+
+async function getUserQuotaFromFirestore(
+  uid: string,
+  idToken: string
+): Promise<UserQuotaFsState | null> {
+  if (!FIRESTORE_REST_BASE || !idToken || !uid) return null;
+  try {
+    const r = await fsFetch(
+      `${FIRESTORE_REST_BASE}/users/${encodeURIComponent(uid)}`,
+      idToken
+    );
+    if (r.status === 404) {
+      return {
+        exists: false,
+        freeSearchesUsed: 0,
+        freeQuotaResetAtMs: null,
+        paidSearchesUsed: 0,
+        paidQuotaResetAtMs: null,
+      };
+    }
+    if (!r.ok) return null;
+    const doc = (await r.json()) as FsDocument;
+    const m = decodeFsDocToMap(doc);
+    const usedRaw = typeof m.freeSearchesUsed === 'number' ? Math.floor(m.freeSearchesUsed) : 0;
+    const resetStr = typeof m.freeQuotaResetAt === 'string' ? m.freeQuotaResetAt : '';
+    const resetMs = resetStr ? Date.parse(resetStr) : Number.NaN;
+    const paidUsedRaw =
+      typeof m.paidSearchesUsed === 'number' ? Math.floor(m.paidSearchesUsed) : 0;
+    const paidResetStr = typeof m.paidQuotaResetAt === 'string' ? m.paidQuotaResetAt : '';
+    const paidResetMs = paidResetStr ? Date.parse(paidResetStr) : Number.NaN;
+    return {
+      exists: true,
+      freeSearchesUsed: Math.max(0, Math.min(FREE_DAILY_SEARCH_LIMIT, usedRaw)),
+      freeQuotaResetAtMs: Number.isFinite(resetMs) ? resetMs : null,
+      paidSearchesUsed: Math.max(0, Math.min(PAID_SEARCH_DAILY_LIMIT, paidUsedRaw)),
+      paidQuotaResetAtMs: Number.isFinite(paidResetMs) ? paidResetMs : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function syncUserQuotaToFirestore(params: {
+  uid: string;
+  email: string;
+  displayName?: string;
+  freeSearchesUsed: number;
+  nextResetAtMs: number;
+  idToken: string;
+  fsState: UserQuotaFsState | null;
+}): Promise<void> {
+  if (!FIRESTORE_REST_BASE || !params.idToken || !params.uid) return;
+  const clampedUsed = Math.max(0, Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(params.freeSearchesUsed)));
+  const resetIso = new Date(
+    Math.max(Date.now() + 60 * 1000, params.nextResetAtMs)
+  ).toISOString();
+
+  try {
+    if (!params.fsState || !params.fsState.exists) {
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  uid: { stringValue: params.uid },
+                  email: { stringValue: params.email },
+                  displayName: { stringValue: (params.displayName || 'Agency User').slice(0, 120) },
+                  freeSearchesUsed: { integerValue: String(Math.min(1, clampedUsed)) },
+                  freeQuotaResetAt: { timestampValue: resetIso },
+                  plan: { stringValue: 'free' },
+                  planExpiresAt: { nullValue: null },
+                  lastPaymentRef: { nullValue: null },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const isExpiredReset =
+      params.fsState.freeQuotaResetAtMs !== null && params.fsState.freeQuotaResetAtMs <= now;
+
+    if (isExpiredReset) {
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: { fieldPaths: ['freeSearchesUsed', 'freeQuotaResetAt'] },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  freeSearchesUsed: { integerValue: String(Math.min(1, clampedUsed)) },
+                  freeQuotaResetAt: { timestampValue: resetIso },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+      });
+      return;
+    }
+
+    if (clampedUsed > params.fsState.freeSearchesUsed && params.fsState.freeSearchesUsed < FREE_DAILY_SEARCH_LIMIT) {
+      const nextValue = params.fsState.freeSearchesUsed + 1;
+      const keepExistingFutureReset =
+        params.fsState.freeQuotaResetAtMs !== null && params.fsState.freeQuotaResetAtMs > now + 5000;
+      const effectiveResetIso = keepExistingFutureReset
+        ? new Date(params.fsState.freeQuotaResetAtMs!).toISOString()
+        : resetIso;
+
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: { fieldPaths: ['freeSearchesUsed', 'freeQuotaResetAt'] },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  freeSearchesUsed: { integerValue: String(nextValue) },
+                  freeQuotaResetAt: { timestampValue: effectiveResetIso },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+      });
+    }
+  } catch (err) {
+    console.warn('[Firestore] syncUserQuotaToFirestore warning:', err);
+  }
+}
+
+async function syncUserPaidQuotaToFirestore(params: {
+  uid: string;
+  email: string;
+  displayName?: string;
+  paidSearchesUsed: number;
+  nextResetAtMs: number;
+  idToken: string;
+  fsState: UserQuotaFsState | null;
+}): Promise<void> {
+  if (!FIRESTORE_REST_BASE || !params.idToken || !params.uid) return;
+  const clampedUsed = Math.max(
+    0,
+    Math.min(PAID_SEARCH_DAILY_LIMIT, Math.floor(params.paidSearchesUsed))
+  );
+  const resetIso = new Date(
+    Math.max(Date.now() + 60 * 1000, params.nextResetAtMs)
+  ).toISOString();
+
+  try {
+    if (!params.fsState || !params.fsState.exists) {
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  uid: { stringValue: params.uid },
+                  email: { stringValue: params.email },
+                  displayName: { stringValue: (params.displayName || 'Agency User').slice(0, 120) },
+                  freeSearchesUsed: { integerValue: '0' },
+                  paidSearchesUsed: { integerValue: String(Math.min(1, clampedUsed)) },
+                  paidQuotaResetAt: { timestampValue: resetIso },
+                  plan: { stringValue: 'free' },
+                  planExpiresAt: { nullValue: null },
+                  lastPaymentRef: { nullValue: null },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const isExpiredReset =
+      params.fsState.paidQuotaResetAtMs !== null && params.fsState.paidQuotaResetAtMs <= now;
+
+    if (isExpiredReset) {
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: { fieldPaths: ['paidSearchesUsed', 'paidQuotaResetAt'] },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  paidSearchesUsed: { integerValue: String(Math.min(1, clampedUsed)) },
+                  paidQuotaResetAt: { timestampValue: resetIso },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+      });
+      return;
+    }
+
+    if (
+      clampedUsed > params.fsState.paidSearchesUsed &&
+      params.fsState.paidSearchesUsed < PAID_SEARCH_DAILY_LIMIT
+    ) {
+      const nextValue = params.fsState.paidSearchesUsed + 1;
+      const keepExistingFutureReset =
+        params.fsState.paidQuotaResetAtMs !== null && params.fsState.paidQuotaResetAtMs > now + 5000;
+      const effectiveResetIso = keepExistingFutureReset
+        ? new Date(params.fsState.paidQuotaResetAtMs!).toISOString()
+        : resetIso;
+
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: { fieldPaths: ['paidSearchesUsed', 'paidQuotaResetAt'] },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  paidSearchesUsed: { integerValue: String(nextValue) },
+                  paidQuotaResetAt: { timestampValue: effectiveResetIso },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+      });
+    }
+  } catch (err) {
+    console.warn('[Firestore] syncUserPaidQuotaToFirestore warning:', err);
   }
 }
 
@@ -1991,8 +2433,10 @@ const CURRENT_FREE_RESET_VERSION = 2;
 
 interface SearchRateLimitRecord {
   dailyCount: number;
+  paidDailyCount?: number;
   lastResetAtMs: number;
   nextResetAtMs: number;
+  paidNextResetAtMs?: number;
   hourlyTimestamps: number[];
   resetVersion?: number;
   lastSearchAtMs?: number;
@@ -2142,11 +2586,19 @@ function syncUserLimitRecord(
     } else {
       record = {
         dailyCount: rawDaily,
+        paidDailyCount:
+          typeof raw.paidDailyCount === 'number' && raw.paidDailyCount >= 0
+            ? Math.floor(raw.paidDailyCount)
+            : 0,
         lastResetAtMs:
           typeof raw.lastResetAtMs === 'number' && Number.isFinite(raw.lastResetAtMs)
             ? raw.lastResetAtMs
             : now,
         nextResetAtMs: raw.nextResetAtMs,
+        paidNextResetAtMs:
+          typeof raw.paidNextResetAtMs === 'number' && Number.isFinite(raw.paidNextResetAtMs)
+            ? raw.paidNextResetAtMs
+            : raw.nextResetAtMs,
         hourlyTimestamps: Array.isArray(raw.hourlyTimestamps)
           ? raw.hourlyTimestamps.filter(
               (ts) => typeof ts === 'number' && ts <= now + 1000
@@ -2164,10 +2616,13 @@ function syncUserLimitRecord(
       }
     }
   } else {
+    const initialNextMidnight = computeNextMidnightMs(now, tzOffsetMinutes);
     record = {
       dailyCount: 0,
+      paidDailyCount: 0,
       lastResetAtMs: now,
-      nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+      nextResetAtMs: initialNextMidnight,
+      paidNextResetAtMs: initialNextMidnight,
       hourlyTimestamps: [],
       resetVersion: CURRENT_FREE_RESET_VERSION,
       lockedTzOffsetMinutes: tzOffsetMinutes,
@@ -2182,17 +2637,39 @@ function syncUserLimitRecord(
       record.dailyCount === 0
         ? tzOffsetMinutes
         : record.lockedTzOffsetMinutes ?? tzOffsetMinutes;
+    const rolledResetAtMs = Math.max(
+      now + MIN_DAILY_RESET_INTERVAL_MS,
+      computeNextMidnightMs(now, effectiveTz)
+    );
     record = {
+      ...record,
       dailyCount: 0,
+      paidDailyCount:
+        typeof record.paidNextResetAtMs === 'number' && now < record.paidNextResetAtMs
+          ? record.paidDailyCount ?? 0
+          : 0,
       lastResetAtMs: now,
-      nextResetAtMs: Math.max(
-        now + MIN_DAILY_RESET_INTERVAL_MS,
-        computeNextMidnightMs(now, effectiveTz)
+      nextResetAtMs: rolledResetAtMs,
+      paidNextResetAtMs:
+        typeof record.paidNextResetAtMs === 'number' && now < record.paidNextResetAtMs
+          ? record.paidNextResetAtMs
+          : rolledResetAtMs,
+      hourlyTimestamps: record.hourlyTimestamps.filter(
+        (ts) => ts > now - SEARCH_WINDOW_MS && ts <= now + 1000
       ),
-      hourlyTimestamps: [],
       resetVersion: CURRENT_FREE_RESET_VERSION,
       lockedTzOffsetMinutes: effectiveTz,
     };
+    changed = true;
+  }
+
+  if (typeof record.paidNextResetAtMs === 'number' && now >= record.paidNextResetAtMs) {
+    const effectiveTz = record.lockedTzOffsetMinutes ?? tzOffsetMinutes;
+    record.paidDailyCount = 0;
+    record.paidNextResetAtMs = Math.max(
+      now + MIN_DAILY_RESET_INTERVAL_MS,
+      computeNextMidnightMs(now, effectiveTz)
+    );
     changed = true;
   }
 
@@ -2200,13 +2677,16 @@ function syncUserLimitRecord(
   return { record, changed };
 }
 
-// HMAC-signed HttpOnly quota cookie so multi-instance / serverless cold starts still enforce 3 free/day per browser
+// HMAC-signed HttpOnly quota cookie so multi-instance / serverless cold starts enforce both free & paid fair-use limits
 interface SignedQuotaCookiePayload {
   uid: string;
   dailyCount: number;
   lastResetAtMs: number;
   nextResetAtMs: number;
   lastSearchAtMs?: number;
+  paidDailyCount?: number;
+  paidNextResetAtMs?: number;
+  paidHourlyTsSec?: number[];
 }
 
 function parseCookies(req: Request): Record<string, string> {
@@ -2242,12 +2722,15 @@ function readSignedQuotaCookie(req: Request, uid: string): SignedQuotaCookiePayl
       return null;
     }
     const parsed = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8')) as SignedQuotaCookiePayload;
+    const now = Date.now();
+    const freeValid = typeof parsed?.nextResetAtMs === 'number' && now < parsed.nextResetAtMs;
+    const paidValid =
+      typeof parsed?.paidNextResetAtMs === 'number' && now < parsed.paidNextResetAtMs;
     if (
       !parsed ||
       parsed.uid !== uid ||
       typeof parsed.dailyCount !== 'number' ||
-      typeof parsed.nextResetAtMs !== 'number' ||
-      Date.now() >= parsed.nextResetAtMs
+      (!freeValid && !paidValid)
     ) {
       return null;
     }
@@ -2426,20 +2909,26 @@ function consumeSearchRateLimit(
 ): {
   allowed: boolean;
   dailyLimitReached?: boolean;
+  paidFairUseLimitReached?: boolean;
   retryAfterSeconds: number;
   freeSearchesUsed: number;
   freeSearchesRemaining: number;
+  paidSearchesUsed?: number;
+  paidSearchesRemaining?: number;
+  paidNextResetAtMs?: number;
+  paidHourlyTsSec?: number[];
   nextResetAt: string;
   nextResetAtMs: number;
   lastResetAtMs: number;
   lastSearchAtMs?: number;
   searchToken?: string;
+  error?: string;
 } {
   const now = Date.now();
   const store = readSearchRateLimits();
   const { record } = syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now);
 
-  // Merge signed browser cookie state if container restarted or hit another serverless instance
+  // Merge signed browser cookie / Firestore state if container restarted or hit another serverless instance
   if (cookieQuota && cookieQuota.dailyCount > record.dailyCount && now < cookieQuota.nextResetAtMs) {
     record.dailyCount = Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(cookieQuota.dailyCount));
     record.nextResetAtMs = Math.max(record.nextResetAtMs, cookieQuota.nextResetAtMs);
@@ -2509,7 +2998,142 @@ function consumeSearchRateLimit(
     };
   }
 
-  // Paid plan: truly unlimited searches without hourly search rate limits
+  // Paid plan fair-use anti-abuse protection (cooldown + per-minute burst + hourly + daily cap)
+  let paidDailyCount = Math.max(0, Math.floor(record.paidDailyCount ?? 0));
+  let paidNextResetAtMs =
+    typeof record.paidNextResetAtMs === 'number' && record.paidNextResetAtMs > now
+      ? record.paidNextResetAtMs
+      : record.nextResetAtMs;
+
+  if (
+    cookieQuota &&
+    typeof cookieQuota.paidDailyCount === 'number' &&
+    typeof cookieQuota.paidNextResetAtMs === 'number' &&
+    now < cookieQuota.paidNextResetAtMs
+  ) {
+    paidDailyCount = Math.max(
+      paidDailyCount,
+      Math.min(PAID_SEARCH_DAILY_LIMIT, Math.floor(cookieQuota.paidDailyCount))
+    );
+    paidNextResetAtMs = Math.max(paidNextResetAtMs, cookieQuota.paidNextResetAtMs);
+  }
+
+  const mergedLastSearchMs = Math.max(
+    record.lastSearchAtMs ?? 0,
+    typeof cookieQuota?.lastSearchAtMs === 'number' ? cookieQuota.lastSearchAtMs : 0
+  );
+
+  // Merge sliding 1-hour search timestamps from store + signed cookie
+  const mergedTsSet = new Set<number>();
+  for (const ts of record.hourlyTimestamps) {
+    if (ts > now - SEARCH_WINDOW_MS && ts <= now + 1000) {
+      mergedTsSet.add(Math.floor(ts / 1000) * 1000);
+    }
+  }
+  if (Array.isArray(cookieQuota?.paidHourlyTsSec)) {
+    for (const sec of cookieQuota.paidHourlyTsSec) {
+      if (typeof sec === 'number' && Number.isFinite(sec)) {
+        const ms = Math.floor(sec) * 1000;
+        if (ms > now - SEARCH_WINDOW_MS && ms <= now + 1000) {
+          mergedTsSet.add(ms);
+        }
+      }
+    }
+  }
+  const hourlyTimestamps = Array.from(mergedTsSet).sort((a, b) => a - b);
+  const lastMinuteTimestamps = hourlyTimestamps.filter((ts) => ts > now - MINUTE_MS);
+  const currentHourlyTsSec = hourlyTimestamps
+    .slice(-PAID_SEARCH_HOURLY_LIMIT)
+    .map((ts) => Math.floor(ts / 1000));
+  const paidNextResetIso = new Date(paidNextResetAtMs).toISOString();
+
+  const buildPaidDenied = (retryAfterSeconds: number, error: string) => ({
+    allowed: false,
+    dailyLimitReached: false,
+    paidFairUseLimitReached: true,
+    retryAfterSeconds: Math.max(1, retryAfterSeconds),
+    freeSearchesUsed: 0,
+    freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
+    paidSearchesUsed: paidDailyCount,
+    paidSearchesRemaining: Math.max(0, PAID_SEARCH_DAILY_LIMIT - paidDailyCount),
+    paidNextResetAtMs,
+    paidHourlyTsSec: currentHourlyTsSec,
+    nextResetAt: paidNextResetIso,
+    nextResetAtMs: paidNextResetAtMs,
+    lastResetAtMs: record.lastResetAtMs,
+    lastSearchAtMs: mergedLastSearchMs || undefined,
+    error,
+  });
+
+  // 1. Short cooldown to stop automated scraping loops
+  if (mergedLastSearchMs > 0 && now - mergedLastSearchMs < PAID_SEARCH_COOLDOWN_MS) {
+    const waitSec = Math.max(1, Math.ceil((PAID_SEARCH_COOLDOWN_MS - (now - mergedLastSearchMs)) / 1000));
+    return buildPaidDenied(
+      waitSec,
+      `Please wait ${waitSec}s before starting another scan (anti-abuse cooldown).`
+    );
+  }
+
+  // 2. Per-minute burst guard (per account + per IP)
+  if (lastMinuteTimestamps.length >= PAID_SEARCH_PER_MINUTE_LIMIT) {
+    const oldestMinTs = lastMinuteTimestamps[0] ?? now;
+    const waitSec = Math.max(1, Math.ceil((oldestMinTs + MINUTE_MS - now) / 1000));
+    return buildPaidDenied(
+      waitSec,
+      `Scan pace limit reached (${PAID_SEARCH_PER_MINUTE_LIMIT} scans/minute). Please wait ${formatRetryWait(waitSec)} and try again.`
+    );
+  }
+  const ipTag = clientIp && clientIp !== 'unknown' ? clientIp : '';
+  if (ipTag) {
+    const ipBurst = enforceMultiWindowLimit([
+      {
+        key: `paid_search_ip_min:${ipTag}`,
+        max: PAID_SEARCH_IP_PER_MINUTE_LIMIT,
+        windowMs: MINUTE_MS,
+        label: 'minute',
+      },
+      {
+        key: `paid_search_ip_hr:${ipTag}`,
+        max: PAID_SEARCH_IP_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      },
+    ]);
+    if (!ipBurst.allowed) {
+      return buildPaidDenied(
+        ipBurst.retryAfterSeconds,
+        `High scan activity detected from this network. Please wait ${formatRetryWait(ipBurst.retryAfterSeconds)} and try again.`
+      );
+    }
+  }
+
+  // 3. Hourly fair-use cap per paid account
+  if (hourlyTimestamps.length >= PAID_SEARCH_HOURLY_LIMIT) {
+    const oldestHrTs = hourlyTimestamps[0] ?? now;
+    const waitSec = Math.max(1, Math.ceil((oldestHrTs + SEARCH_WINDOW_MS - now) / 1000));
+    return buildPaidDenied(
+      waitSec,
+      `Hourly fair-use limit reached (${PAID_SEARCH_HOURLY_LIMIT} scans/hour). Please try again in ${formatRetryWait(waitSec)}.`
+    );
+  }
+
+  // 4. Daily fair-use cap per paid account (resets at 12:00 AM, persisted in Firestore)
+  if (paidDailyCount >= PAID_SEARCH_DAILY_LIMIT) {
+    const waitSec = Math.max(1, Math.ceil((paidNextResetAtMs - now) / 1000));
+    return buildPaidDenied(
+      waitSec,
+      `Daily fair-use limit reached (${PAID_SEARCH_DAILY_LIMIT} scans/day). Your limit resets automatically at 12:00 AM.`
+    );
+  }
+
+  paidDailyCount += 1;
+  hourlyTimestamps.push(now);
+  const prunedHourly = hourlyTimestamps.slice(-PAID_SEARCH_HOURLY_LIMIT);
+  const updatedHourlyTsSec = prunedHourly.map((ts) => Math.floor(ts / 1000));
+
+  record.paidDailyCount = paidDailyCount;
+  record.paidNextResetAtMs = paidNextResetAtMs;
+  record.hourlyTimestamps = prunedHourly;
   record.lastSearchAtMs = now;
   store[rateKey] = record;
   try {
@@ -2523,10 +3147,14 @@ function consumeSearchRateLimit(
     retryAfterSeconds: 0,
     freeSearchesUsed: 0,
     freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
-    nextResetAt: nextResetIso,
-    nextResetAtMs: record.nextResetAtMs,
+    paidSearchesUsed: paidDailyCount,
+    paidSearchesRemaining: Math.max(0, PAID_SEARCH_DAILY_LIMIT - paidDailyCount),
+    paidNextResetAtMs,
+    paidHourlyTsSec: updatedHourlyTsSec,
+    nextResetAt: paidNextResetIso,
+    nextResetAtMs: paidNextResetAtMs,
     lastResetAtMs: record.lastResetAtMs,
-    lastSearchAtMs: record.lastSearchAtMs,
+    lastSearchAtMs: now,
     searchToken: createSignedSearchToken(uidForToken),
   };
 }
@@ -2593,7 +3221,7 @@ export function createApiApp(): express.Express {
     res.json({ ok: true, service: 'leadfind-api' });
   });
 
-  // Backend search authorization & daily 12:00 AM reset enforcement
+  // Backend search authorization & daily 12:00 AM reset enforcement (free + paid fair-use)
   app.post('/api/search/authorize', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
     if (!verifiedUser) {
@@ -2608,13 +3236,53 @@ export function createApiApp(): express.Express {
     const tzOffsetMinutes = normalizeTzOffsetMinutes(rawTz);
     const isPaid = Boolean(await getActiveSubscriptionAsync(uid, verifiedUser.idToken));
     const cookieQuota = readSignedQuotaCookie(req, uid);
+    const fsQuota = await getUserQuotaFromFirestore(uid, verifiedUser.idToken);
+    const now = Date.now();
+    const fsFreeActiveWindow =
+      !isPaid &&
+      fsQuota &&
+      fsQuota.exists &&
+      fsQuota.freeSearchesUsed > 0 &&
+      (fsQuota.freeQuotaResetAtMs === null || fsQuota.freeQuotaResetAtMs > now);
+    const fsPaidActiveWindow =
+      isPaid &&
+      fsQuota &&
+      fsQuota.exists &&
+      fsQuota.paidSearchesUsed > 0 &&
+      (fsQuota.paidQuotaResetAtMs === null || fsQuota.paidQuotaResetAtMs > now);
+
+    const mergedExternalQuota: SignedQuotaCookiePayload | null = (() => {
+      if (!fsFreeActiveWindow && !fsPaidActiveWindow) return cookieQuota;
+      const fsFreeNextReset =
+        fsQuota?.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzOffsetMinutes);
+      const fsPaidNextReset =
+        fsQuota?.paidQuotaResetAtMs ?? computeNextMidnightMs(now, tzOffsetMinutes);
+      const base: SignedQuotaCookiePayload = cookieQuota
+        ? { ...cookieQuota }
+        : {
+            uid,
+            dailyCount: 0,
+            lastResetAtMs: now,
+            nextResetAtMs: fsFreeNextReset,
+          };
+      if (fsFreeActiveWindow && fsQuota) {
+        base.dailyCount = Math.max(base.dailyCount, fsQuota.freeSearchesUsed);
+        base.nextResetAtMs = Math.max(base.nextResetAtMs, fsFreeNextReset);
+      }
+      if (fsPaidActiveWindow && fsQuota) {
+        base.paidDailyCount = Math.max(base.paidDailyCount ?? 0, fsQuota.paidSearchesUsed);
+        base.paidNextResetAtMs = Math.max(base.paidNextResetAtMs ?? 0, fsPaidNextReset);
+      }
+      return base;
+    })();
+
     const result = consumeSearchRateLimit(
       `uid:${uid}`,
       isPaid,
       tzOffsetMinutes,
       uid,
       getClientIp(req),
-      cookieQuota
+      mergedExternalQuota
     );
 
     if (!isPaid) {
@@ -2625,9 +3293,41 @@ export function createApiApp(): express.Express {
         nextResetAtMs: result.nextResetAtMs,
         lastSearchAtMs: result.lastSearchAtMs,
       });
+      await syncUserQuotaToFirestore({
+        uid,
+        email: verifiedUser.rawEmail || verifiedUser.email,
+        displayName: verifiedUser.displayName,
+        freeSearchesUsed: result.freeSearchesUsed,
+        nextResetAtMs: result.nextResetAtMs,
+        idToken: verifiedUser.idToken,
+        fsState: fsQuota,
+      });
+    } else {
+      setSignedQuotaCookie(res, req, {
+        uid,
+        dailyCount: cookieQuota?.dailyCount ?? 0,
+        lastResetAtMs: result.lastResetAtMs,
+        nextResetAtMs: result.paidNextResetAtMs ?? result.nextResetAtMs,
+        lastSearchAtMs: result.lastSearchAtMs,
+        paidDailyCount: result.paidSearchesUsed ?? 0,
+        paidNextResetAtMs: result.paidNextResetAtMs ?? result.nextResetAtMs,
+        paidHourlyTsSec: result.paidHourlyTsSec ?? [],
+      });
+      if (result.allowed && typeof result.paidSearchesUsed === 'number') {
+        await syncUserPaidQuotaToFirestore({
+          uid,
+          email: verifiedUser.rawEmail || verifiedUser.email,
+          displayName: verifiedUser.displayName,
+          paidSearchesUsed: result.paidSearchesUsed,
+          nextResetAtMs: result.paidNextResetAtMs ?? result.nextResetAtMs,
+          idToken: verifiedUser.idToken,
+          fsState: fsQuota,
+        });
+      }
     }
 
     if (!result.allowed) {
+      res.setHeader('Retry-After', String(Math.max(1, result.retryAfterSeconds)));
       if (result.dailyLimitReached) {
         res.status(429).json({
           ok: false,
@@ -2644,10 +3344,16 @@ export function createApiApp(): express.Express {
 
       res.status(429).json({
         ok: false,
+        dailyLimitReached: false,
+        paidFairUseLimitReached: Boolean(result.paidFairUseLimitReached),
         rateLimited: true,
         retryAfterSeconds: result.retryAfterSeconds,
         nextResetAt: result.nextResetAt,
-        error: 'Search temporarily paused due to high scan activity. Please try again in a few minutes.',
+        paidSearchesUsed: result.paidSearchesUsed,
+        paidSearchesRemaining: result.paidSearchesRemaining,
+        error:
+          result.error ||
+          'Search temporarily paused due to high scan activity. Please try again in a few minutes.',
       });
       return;
     }
@@ -2657,6 +3363,8 @@ export function createApiApp(): express.Express {
       searchToken: result.searchToken,
       freeSearchesUsed: result.freeSearchesUsed,
       freeSearchesRemaining: result.freeSearchesRemaining,
+      paidSearchesUsed: result.paidSearchesUsed,
+      paidSearchesRemaining: result.paidSearchesRemaining,
       nextResetAt: result.nextResetAt,
     });
   });
@@ -2673,7 +3381,71 @@ export function createApiApp(): express.Express {
     const tzOffsetMinutes = normalizeTzOffsetMinutes(req.query.tzOffsetMinutes);
     const active = await getActiveSubscriptionAsync(uid, verifiedUser.idToken);
     const cookieQuota = readSignedQuotaCookie(req, uid);
-    const quota = getSearchQuotaState(`uid:${uid}`, Boolean(active), tzOffsetMinutes, cookieQuota);
+    const fsQuota = await getUserQuotaFromFirestore(uid, verifiedUser.idToken);
+    const now = Date.now();
+
+    if (
+      !active &&
+      fsQuota &&
+      fsQuota.exists &&
+      fsQuota.freeQuotaResetAtMs !== null &&
+      fsQuota.freeQuotaResetAtMs <= now
+    ) {
+      await syncUserQuotaToFirestore({
+        uid,
+        email: verifiedUser.rawEmail || verifiedUser.email,
+        displayName: verifiedUser.displayName,
+        freeSearchesUsed: 0,
+        nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+        idToken: verifiedUser.idToken,
+        fsState: fsQuota,
+      });
+    } else if (
+      active &&
+      fsQuota &&
+      fsQuota.exists &&
+      fsQuota.paidQuotaResetAtMs !== null &&
+      fsQuota.paidQuotaResetAtMs <= now
+    ) {
+      await syncUserPaidQuotaToFirestore({
+        uid,
+        email: verifiedUser.rawEmail || verifiedUser.email,
+        displayName: verifiedUser.displayName,
+        paidSearchesUsed: 0,
+        nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+        idToken: verifiedUser.idToken,
+        fsState: fsQuota,
+      });
+    }
+
+    const fsIsActiveWindow =
+      !active &&
+      fsQuota &&
+      fsQuota.exists &&
+      fsQuota.freeSearchesUsed > 0 &&
+      (fsQuota.freeQuotaResetAtMs === null || fsQuota.freeQuotaResetAtMs > now);
+
+    const mergedQuotaHint: SignedQuotaCookiePayload | null = (() => {
+      if (!fsIsActiveWindow) return cookieQuota;
+      const fsNextReset = fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzOffsetMinutes);
+      if (!cookieQuota) {
+        return {
+          uid,
+          dailyCount: fsQuota.freeSearchesUsed,
+          lastResetAtMs: now,
+          nextResetAtMs: fsNextReset,
+        };
+      }
+      return {
+        uid,
+        dailyCount: Math.max(cookieQuota.dailyCount, fsQuota.freeSearchesUsed),
+        lastResetAtMs: cookieQuota.lastResetAtMs,
+        nextResetAtMs: Math.max(cookieQuota.nextResetAtMs, fsNextReset),
+        lastSearchAtMs: cookieQuota.lastSearchAtMs,
+      };
+    })();
+
+    const quota = getSearchQuotaState(`uid:${uid}`, Boolean(active), tzOffsetMinutes, mergedQuotaHint);
     if (!active) {
       setSignedQuotaCookie(res, req, {
         uid,
@@ -2702,6 +3474,14 @@ export function createApiApp(): express.Express {
     const activePaidCount = allActiveSubs.length;
     const totalRevenueInr = allActiveSubs.reduce((acc, s) => acc + (s.amountInr || 0), 0);
 
+    const paidDailyUsed =
+      active &&
+      fsQuota &&
+      fsQuota.exists &&
+      (fsQuota.paidQuotaResetAtMs === null || fsQuota.paidQuotaResetAtMs > now)
+        ? fsQuota.paidSearchesUsed
+        : 0;
+
     res.json({
       ok: true,
       serverVerified: true,
@@ -2714,6 +3494,10 @@ export function createApiApp(): express.Express {
       freeDailyLimit: quota.freeDailyLimit,
       freeSearchesUsed: quota.freeSearchesUsed,
       freeSearchesRemaining: quota.freeSearchesRemaining,
+      paidDailyLimit: PAID_SEARCH_DAILY_LIMIT,
+      paidHourlyLimit: PAID_SEARCH_HOURLY_LIMIT,
+      paidSearchesUsed: paidDailyUsed,
+      paidSearchesRemaining: Math.max(0, PAID_SEARCH_DAILY_LIMIT - paidDailyUsed),
       nextResetAt: quota.nextResetAt,
       isAdmin: adminUser,
       pendingUtrCount,
@@ -2809,7 +3593,7 @@ export function createApiApp(): express.Express {
     const entry: PaymentUtrRequest = {
       utr: utrCheck.normalized,
       uid: verifiedUser.uid,
-      email: verifiedUser.email,
+      email: verifiedUser.rawEmail || verifiedUser.email,
       plan,
       amountInr,
       status: 'pending',
@@ -3042,15 +3826,6 @@ export function createApiApp(): express.Express {
     entry.status = 'approved';
     entry.reviewedAt = nowIso;
     entry.reviewedBy = verifiedUser.email;
-    await updatePaymentRequestStatusInFirestore(
-      cleanUtr,
-      {
-        status: 'approved',
-        reviewedAt: nowIso,
-        reviewedBy: verifiedUser.email,
-      },
-      verifiedUser.idToken
-    );
 
     const subscription: ServerSubscriptionRecord = {
       uid: entry.uid,
@@ -3063,7 +3838,30 @@ export function createApiApp(): express.Express {
       expiresAt,
       updatedAt: nowIso,
     };
-    await saveSubscriptionToFirestore(subscription, verifiedUser.idToken);
+    const subSaved = await saveSubscriptionToFirestore(subscription, verifiedUser.idToken);
+    if (!subSaved.ok) {
+      res.status(502).json({
+        ok: false,
+        error:
+          subSaved.error ||
+          'Failed to save paid subscription to Firestore. Ensure Firebase rules are deployed and try again.',
+      });
+      return;
+    }
+
+    const reqUpdated = await updatePaymentRequestStatusInFirestore(
+      cleanUtr,
+      {
+        status: 'approved',
+        reviewedAt: nowIso,
+        reviewedBy: verifiedUser.email,
+      },
+      verifiedUser.idToken,
+      entry
+    );
+    if (!reqUpdated) {
+      console.warn('[Firestore] Subscription saved, but payment_requests status update failed for UTR:', cleanUtr);
+    }
 
     res.json({ ok: true, approved: entry, subscription });
   });
@@ -3097,7 +3895,8 @@ export function createApiApp(): express.Express {
         reviewedBy: verifiedUser.email,
         note: cleanNote,
       },
-      verifiedUser.idToken
+      verifiedUser.idToken,
+      entry
     );
 
     const activeSub = await getActiveSubscriptionAsync(entry.uid, verifiedUser.idToken);
@@ -3176,6 +3975,47 @@ export function createApiApp(): express.Express {
         ok: false,
         requiresUpgrade: true,
         error: 'Active paid plan (₹99/week or ₹199/month) verified on server is required for AI Lead Audit & Ice-Breakers.',
+      });
+      return;
+    }
+
+    const aiClientIp = getClientIp(req);
+    const aiRateChecks = [
+      {
+        key: `ai_summary_min:${verifiedUser.uid}`,
+        max: PAID_AI_SUMMARY_PER_MINUTE_LIMIT,
+        windowMs: MINUTE_MS,
+        label: 'minute',
+      },
+      {
+        key: `ai_summary_hr:${verifiedUser.uid}`,
+        max: PAID_AI_SUMMARY_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      },
+      {
+        key: `ai_summary_day:${verifiedUser.uid}`,
+        max: PAID_AI_SUMMARY_DAILY_LIMIT,
+        windowMs: DAY_MS,
+        label: 'day',
+      },
+    ];
+    if (aiClientIp && aiClientIp !== 'unknown') {
+      aiRateChecks.push({
+        key: `ai_summary_ip_hr:${aiClientIp}`,
+        max: PAID_AI_SUMMARY_IP_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      });
+    }
+    const aiLimit = enforceMultiWindowLimit(aiRateChecks);
+    if (!aiLimit.allowed) {
+      res.setHeader('Retry-After', String(aiLimit.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        retryAfterSeconds: aiLimit.retryAfterSeconds,
+        error: `AI Lead Audit fair-use limit reached (${PAID_AI_SUMMARY_PER_MINUTE_LIMIT}/min, ${PAID_AI_SUMMARY_HOURLY_LIMIT}/hour). Please try again in ${formatRetryWait(aiLimit.retryAfterSeconds)}.`,
       });
       return;
     }
@@ -3312,12 +4152,59 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    if (!hasPaid && !checkBurstLimit(`enrich:${resolvedUid}`, 30, 60 * 60 * 1000)) {
-      res.status(429).json({
-        ok: false,
-        error: 'Enrichment rate limit reached. Please wait a few minutes before enriching more leads.',
-      });
-      return;
+    const enrichClientIp = getClientIp(req);
+    if (!hasPaid) {
+      const freeEnrichLimit = checkBurstLimitWithRetry(`enrich:${resolvedUid}`, 30, SEARCH_WINDOW_MS);
+      if (!freeEnrichLimit.allowed) {
+        res.setHeader('Retry-After', String(freeEnrichLimit.retryAfterSeconds));
+        res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: freeEnrichLimit.retryAfterSeconds,
+          error: 'Enrichment rate limit reached. Please wait a few minutes before enriching more leads.',
+        });
+        return;
+      }
+    } else {
+      const paidEnrichChecks = [
+        {
+          key: `paid_enrich_min:${resolvedUid}`,
+          max: PAID_ENRICH_PER_MINUTE_LIMIT,
+          windowMs: MINUTE_MS,
+          label: 'minute',
+        },
+        {
+          key: `paid_enrich_hr:${resolvedUid}`,
+          max: PAID_ENRICH_HOURLY_LIMIT,
+          windowMs: SEARCH_WINDOW_MS,
+          label: 'hour',
+        },
+        {
+          key: `paid_enrich_day:${resolvedUid}`,
+          max: PAID_ENRICH_DAILY_LIMIT,
+          windowMs: DAY_MS,
+          label: 'day',
+        },
+      ];
+      if (enrichClientIp && enrichClientIp !== 'unknown') {
+        paidEnrichChecks.push({
+          key: `paid_enrich_ip_hr:${enrichClientIp}`,
+          max: PAID_ENRICH_IP_HOURLY_LIMIT,
+          windowMs: SEARCH_WINDOW_MS,
+          label: 'hour',
+        });
+      }
+      const paidEnrichLimit = enforceMultiWindowLimit(paidEnrichChecks);
+      if (!paidEnrichLimit.allowed) {
+        res.setHeader('Retry-After', String(paidEnrichLimit.retryAfterSeconds));
+        res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: paidEnrichLimit.retryAfterSeconds,
+          error: `Enrichment fair-use limit reached (${PAID_ENRICH_HOURLY_LIMIT} leads/hour). Please try again in ${formatRetryWait(paidEnrichLimit.retryAfterSeconds)}.`,
+        });
+        return;
+      }
     }
 
     const parsedUrl =
@@ -3968,8 +4855,31 @@ export function createApiApp(): express.Express {
         res.status(403).json({ error: 'Valid single-use search authorization token is required.' });
         return;
       }
-      if (!isPaidUser && !checkBurstLimit(`places_text:${uid}`, 12, 60 * 60 * 1000)) {
-        res.status(429).json({ error: 'Search temporarily paused due to high scan activity.' });
+      const placesRateLimit = isPaidUser
+        ? enforceMultiWindowLimit([
+            {
+              key: `places_text_paid_min:${uid}`,
+              max: PAID_SEARCH_PER_MINUTE_LIMIT + 2,
+              windowMs: MINUTE_MS,
+              label: 'minute',
+            },
+            {
+              key: `places_text_paid_hr:${uid}`,
+              max: PAID_SEARCH_HOURLY_LIMIT + 5,
+              windowMs: SEARCH_WINDOW_MS,
+              label: 'hour',
+            },
+          ])
+        : checkBurstLimitWithRetry(`places_text:${uid}`, 12, SEARCH_WINDOW_MS);
+      if (!placesRateLimit.allowed) {
+        res.setHeader('Retry-After', String(placesRateLimit.retryAfterSeconds));
+        res.status(429).json({
+          rateLimited: true,
+          retryAfterSeconds: placesRateLimit.retryAfterSeconds,
+          error: isPaidUser
+            ? `Search fair-use pace limit reached. Please try again in ${formatRetryWait(placesRateLimit.retryAfterSeconds)}.`
+            : 'Search temporarily paused due to high scan activity.',
+        });
         return;
       }
 
@@ -4117,26 +5027,114 @@ export function createApiApp(): express.Express {
       ? Math.min(Math.max(10, Number(maxResultCount) || 40), 40)
       : 10;
     if (!verifySearchTokenForUid(searchToken, resolvedUid, { consume: true, scope: 'search' })) {
+      const tzNorm = normalizeTzOffsetMinutes(tzOffsetMinutes);
+      const cookieQuota = readSignedQuotaCookie(req, resolvedUid);
+      const fsQuota = await getUserQuotaFromFirestore(resolvedUid, verifiedUser.idToken);
+      const now = Date.now();
+      const mergedHint: SignedQuotaCookiePayload | null = (() => {
+        if (!fsQuota || !fsQuota.exists) return cookieQuota;
+        const base: SignedQuotaCookiePayload = cookieQuota
+          ? { ...cookieQuota }
+          : {
+              uid: resolvedUid,
+              dailyCount: 0,
+              lastResetAtMs: now,
+              nextResetAtMs: fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm),
+            };
+        if (
+          !isPaidUser &&
+          fsQuota.freeSearchesUsed > 0 &&
+          (fsQuota.freeQuotaResetAtMs === null || fsQuota.freeQuotaResetAtMs > now)
+        ) {
+          base.dailyCount = Math.max(base.dailyCount, fsQuota.freeSearchesUsed);
+          base.nextResetAtMs = Math.max(
+            base.nextResetAtMs,
+            fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+          );
+        }
+        if (
+          isPaidUser &&
+          fsQuota.paidSearchesUsed > 0 &&
+          (fsQuota.paidQuotaResetAtMs === null || fsQuota.paidQuotaResetAtMs > now)
+        ) {
+          base.paidDailyCount = Math.max(base.paidDailyCount ?? 0, fsQuota.paidSearchesUsed);
+          base.paidNextResetAtMs = Math.max(
+            base.paidNextResetAtMs ?? 0,
+            fsQuota.paidQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+          );
+        }
+        return base;
+      })();
       const limitCheck = consumeSearchRateLimit(
         `uid:${resolvedUid}`,
         isPaidUser,
-        normalizeTzOffsetMinutes(tzOffsetMinutes),
+        tzNorm,
         resolvedUid,
         getClientIp(req),
-        readSignedQuotaCookie(req, resolvedUid)
+        mergedHint
       );
+      if (isPaidUser && limitCheck.allowed && typeof limitCheck.paidSearchesUsed === 'number') {
+        setSignedQuotaCookie(res, req, {
+          uid: resolvedUid,
+          dailyCount: cookieQuota?.dailyCount ?? 0,
+          lastResetAtMs: limitCheck.lastResetAtMs,
+          nextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          lastSearchAtMs: limitCheck.lastSearchAtMs,
+          paidDailyCount: limitCheck.paidSearchesUsed,
+          paidNextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          paidHourlyTsSec: limitCheck.paidHourlyTsSec ?? [],
+        });
+        await syncUserPaidQuotaToFirestore({
+          uid: resolvedUid,
+          email: verifiedUser.rawEmail || verifiedUser.email,
+          displayName: verifiedUser.displayName,
+          paidSearchesUsed: limitCheck.paidSearchesUsed,
+          nextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          idToken: verifiedUser.idToken,
+          fsState: fsQuota,
+        });
+      }
       if (!limitCheck.allowed) {
+        res.setHeader('Retry-After', String(Math.max(1, limitCheck.retryAfterSeconds)));
         res.status(429).json({
           ok: false,
           dailyLimitReached: Boolean(limitCheck.dailyLimitReached),
+          paidFairUseLimitReached: Boolean(limitCheck.paidFairUseLimitReached),
           rateLimited: !limitCheck.dailyLimitReached,
           retryAfterSeconds: limitCheck.retryAfterSeconds,
           nextResetAt: limitCheck.nextResetAt,
           freeSearchesUsed: limitCheck.freeSearchesUsed,
           freeSearchesRemaining: limitCheck.freeSearchesRemaining,
-          error: limitCheck.dailyLimitReached
-            ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now."
-            : 'Search temporarily paused due to high scan activity. Please try again in a few minutes.',
+          error:
+            limitCheck.error ||
+            (limitCheck.dailyLimitReached
+              ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now."
+              : 'Search temporarily paused due to high scan activity. Please try again in a few minutes.'),
+        });
+        return;
+      }
+    } else if (isPaidUser) {
+      const multiBurst = enforceMultiWindowLimit([
+        {
+          key: `multi_engine_paid_min:${resolvedUid}`,
+          max: PAID_SEARCH_PER_MINUTE_LIMIT + 2,
+          windowMs: MINUTE_MS,
+          label: 'minute',
+        },
+        {
+          key: `multi_engine_paid_hr:${resolvedUid}`,
+          max: PAID_SEARCH_HOURLY_LIMIT + 5,
+          windowMs: SEARCH_WINDOW_MS,
+          label: 'hour',
+        },
+      ]);
+      if (!multiBurst.allowed) {
+        res.setHeader('Retry-After', String(multiBurst.retryAfterSeconds));
+        res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: multiBurst.retryAfterSeconds,
+          error: `Search fair-use pace limit reached. Please try again in ${formatRetryWait(multiBurst.retryAfterSeconds)}.`,
         });
         return;
       }
@@ -4460,31 +5458,119 @@ export function createApiApp(): express.Express {
     } = {};
 
     if (!verifySearchTokenForUid(searchToken, resolvedUid, { consume: true, scope: 'search' })) {
+      const tzNorm = normalizeTzOffsetMinutes(tzOffsetMinutes);
+      const cookieQuota = readSignedQuotaCookie(req, resolvedUid);
+      const fsQuota = await getUserQuotaFromFirestore(resolvedUid, verifiedUser.idToken);
+      const now = Date.now();
+      const mergedHint: SignedQuotaCookiePayload | null = (() => {
+        if (!fsQuota || !fsQuota.exists) return cookieQuota;
+        const base: SignedQuotaCookiePayload = cookieQuota
+          ? { ...cookieQuota }
+          : {
+              uid: resolvedUid,
+              dailyCount: 0,
+              lastResetAtMs: now,
+              nextResetAtMs: fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm),
+            };
+        if (
+          !isPaidUser &&
+          fsQuota.freeSearchesUsed > 0 &&
+          (fsQuota.freeQuotaResetAtMs === null || fsQuota.freeQuotaResetAtMs > now)
+        ) {
+          base.dailyCount = Math.max(base.dailyCount, fsQuota.freeSearchesUsed);
+          base.nextResetAtMs = Math.max(
+            base.nextResetAtMs,
+            fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+          );
+        }
+        if (
+          isPaidUser &&
+          fsQuota.paidSearchesUsed > 0 &&
+          (fsQuota.paidQuotaResetAtMs === null || fsQuota.paidQuotaResetAtMs > now)
+        ) {
+          base.paidDailyCount = Math.max(base.paidDailyCount ?? 0, fsQuota.paidSearchesUsed);
+          base.paidNextResetAtMs = Math.max(
+            base.paidNextResetAtMs ?? 0,
+            fsQuota.paidQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+          );
+        }
+        return base;
+      })();
       const limitCheck = consumeSearchRateLimit(
         `uid:${resolvedUid}`,
         isPaidUser,
-        normalizeTzOffsetMinutes(tzOffsetMinutes),
+        tzNorm,
         resolvedUid,
         getClientIp(req),
-        readSignedQuotaCookie(req, resolvedUid)
+        mergedHint
       );
       quotaMeta = {
         freeSearchesUsed: limitCheck.freeSearchesUsed,
         freeSearchesRemaining: limitCheck.freeSearchesRemaining,
         nextResetAt: limitCheck.nextResetAt,
       };
+      if (isPaidUser && limitCheck.allowed && typeof limitCheck.paidSearchesUsed === 'number') {
+        setSignedQuotaCookie(res, req, {
+          uid: resolvedUid,
+          dailyCount: cookieQuota?.dailyCount ?? 0,
+          lastResetAtMs: limitCheck.lastResetAtMs,
+          nextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          lastSearchAtMs: limitCheck.lastSearchAtMs,
+          paidDailyCount: limitCheck.paidSearchesUsed,
+          paidNextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          paidHourlyTsSec: limitCheck.paidHourlyTsSec ?? [],
+        });
+        await syncUserPaidQuotaToFirestore({
+          uid: resolvedUid,
+          email: verifiedUser.rawEmail || verifiedUser.email,
+          displayName: verifiedUser.displayName,
+          paidSearchesUsed: limitCheck.paidSearchesUsed,
+          nextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          idToken: verifiedUser.idToken,
+          fsState: fsQuota,
+        });
+      }
       if (!limitCheck.allowed) {
+        res.setHeader('Retry-After', String(Math.max(1, limitCheck.retryAfterSeconds)));
         res.status(429).json({
           ok: false,
           dailyLimitReached: Boolean(limitCheck.dailyLimitReached),
+          paidFairUseLimitReached: Boolean(limitCheck.paidFairUseLimitReached),
           rateLimited: !limitCheck.dailyLimitReached,
           retryAfterSeconds: limitCheck.retryAfterSeconds,
           nextResetAt: limitCheck.nextResetAt,
           freeSearchesUsed: limitCheck.freeSearchesUsed,
           freeSearchesRemaining: limitCheck.freeSearchesRemaining,
-          error: limitCheck.dailyLimitReached
-            ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now."
-            : 'Search temporarily paused due to high scan activity. Please try again in a few minutes.',
+          error:
+            limitCheck.error ||
+            (limitCheck.dailyLimitReached
+              ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now."
+              : 'Search temporarily paused due to high scan activity. Please try again in a few minutes.'),
+        });
+        return;
+      }
+    } else if (isPaidUser) {
+      const socialBurst = enforceMultiWindowLimit([
+        {
+          key: `social_scrape_paid_min:${resolvedUid}`,
+          max: PAID_SEARCH_PER_MINUTE_LIMIT + 2,
+          windowMs: MINUTE_MS,
+          label: 'minute',
+        },
+        {
+          key: `social_scrape_paid_hr:${resolvedUid}`,
+          max: PAID_SEARCH_HOURLY_LIMIT + 5,
+          windowMs: SEARCH_WINDOW_MS,
+          label: 'hour',
+        },
+      ]);
+      if (!socialBurst.allowed) {
+        res.setHeader('Retry-After', String(socialBurst.retryAfterSeconds));
+        res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: socialBurst.retryAfterSeconds,
+          error: `Social scan fair-use limit reached. Please try again in ${formatRetryWait(socialBurst.retryAfterSeconds)}.`,
         });
         return;
       }
@@ -4761,6 +5847,47 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const emailIp = getClientIp(req);
+    const emailRateChecks = [
+      {
+        key: `outreach_email_min:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_PER_MINUTE_LIMIT,
+        windowMs: MINUTE_MS,
+        label: 'minute',
+      },
+      {
+        key: `outreach_email_hr:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      },
+      {
+        key: `outreach_email_day:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_DAILY_LIMIT,
+        windowMs: DAY_MS,
+        label: 'day',
+      },
+    ];
+    if (emailIp && emailIp !== 'unknown') {
+      emailRateChecks.push({
+        key: `outreach_email_ip_hr:${emailIp}`,
+        max: PAID_OUTREACH_IP_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      });
+    }
+    const emailRate = enforceMultiWindowLimit(emailRateChecks);
+    if (!emailRate.allowed) {
+      res.setHeader('Retry-After', String(emailRate.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        retryAfterSeconds: emailRate.retryAfterSeconds,
+        error: `Email outreach fair-use limit reached (${PAID_OUTREACH_PER_MINUTE_LIMIT}/min, ${PAID_OUTREACH_HOURLY_LIMIT}/hour). Please try again in ${formatRetryWait(emailRate.retryAfterSeconds)}.`,
+      });
+      return;
+    }
+
     if (!to || !subject || !body) {
       res.status(400).json({ ok: false, error: 'Recipient email, subject, and body are required.' });
       return;
@@ -4893,6 +6020,47 @@ export function createApiApp(): express.Express {
         ok: false,
         requiresUpgrade: true,
         error: 'Active paid plan (₹99/week or ₹199/month) verified on server is required for WhatsApp API outreach.',
+      });
+      return;
+    }
+
+    const waIp = getClientIp(req);
+    const waRateChecks = [
+      {
+        key: `outreach_wa_min:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_PER_MINUTE_LIMIT,
+        windowMs: MINUTE_MS,
+        label: 'minute',
+      },
+      {
+        key: `outreach_wa_hr:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      },
+      {
+        key: `outreach_wa_day:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_DAILY_LIMIT,
+        windowMs: DAY_MS,
+        label: 'day',
+      },
+    ];
+    if (waIp && waIp !== 'unknown') {
+      waRateChecks.push({
+        key: `outreach_wa_ip_hr:${waIp}`,
+        max: PAID_OUTREACH_IP_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      });
+    }
+    const waRate = enforceMultiWindowLimit(waRateChecks);
+    if (!waRate.allowed) {
+      res.setHeader('Retry-After', String(waRate.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        retryAfterSeconds: waRate.retryAfterSeconds,
+        error: `WhatsApp outreach fair-use limit reached (${PAID_OUTREACH_PER_MINUTE_LIMIT}/min, ${PAID_OUTREACH_HOURLY_LIMIT}/hour). Please try again in ${formatRetryWait(waRate.retryAfterSeconds)}.`,
       });
       return;
     }

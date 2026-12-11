@@ -455,21 +455,47 @@ export function useAuthAndAccount() {
         nextResetAt: data.nextResetAt ?? null,
       });
     } catch {
-      setServerPlanState((prev) => ({
-        ...prev,
-        checkedUid: user.uid,
-        hasActivePlan: false,
-        plan: 'free',
-        planExpiresAt: null,
-        lastPaymentRef: null,
-      }));
+      setServerPlanState((prev) =>
+        prev.checkedUid === user.uid
+          ? prev
+          : {
+              ...prev,
+              checkedUid: null,
+              hasActivePlan: false,
+              plan: 'free',
+              planExpiresAt: null,
+              lastPaymentRef: null,
+            }
+      );
     }
   }, [user]);
 
-  // Sync payment status & daily search quota from backend server ledger (authoritative source of truth)
+  // Sync payment status & daily search quota from backend server ledger + live Firestore subscription listener
   useEffect(() => {
     if (!authReady || !user) return;
     void refreshPaymentStatus();
+
+    const subPath = `subscriptions/${user.uid}`;
+    const subRef = doc(db, 'subscriptions', user.uid);
+    let lastSubSignature: string | null = null;
+    const unsubSubscription = onSnapshot(
+      subRef,
+      (snap) => {
+        const d = snap.exists() ? snap.data() : null;
+        const sig = d
+          ? `${String(d.plan || '')}:${String(d.expiresAt || '')}:${String(d.paymentRef || '')}:${String(d.updatedAt || '')}`
+          : 'none';
+        if (lastSubSignature !== null && sig !== lastSubSignature) {
+          void refreshPaymentStatus();
+        }
+        lastSubSignature = sig;
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, subPath);
+      }
+    );
+
+    return () => unsubSubscription();
   }, [authReady, user, refreshPaymentStatus]);
 
   // Auto-refresh quota immediately after 12:00 AM daily reset if the workspace stays open

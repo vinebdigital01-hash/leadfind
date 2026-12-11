@@ -622,8 +622,9 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
             setIsEnrichingSocials(true);
             try {
               const batchSize = 3;
+              let hitEnrichRateLimit = false;
               for (let i = 0; i < targetsToEnrich.length; i += batchSize) {
-                if (searchRunSeqRef.current !== runSeq) break;
+                if (searchRunSeqRef.current !== runSeq || hitEnrichRateLimit) break;
                 const batch = targetsToEnrich.slice(i, i + batchSize);
                 await Promise.all(
                   batch.map(async (lead) => {
@@ -634,6 +635,9 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                       category: lead.category,
                       address: lead.formattedAddress,
                     });
+                    if (enrichment.rateLimited) {
+                      hitEnrichRateLimit = true;
+                    }
                     if (searchRunSeqRef.current !== runSeq) return;
                     const bestEmail =
                       enrichment.ownerEmail ||
@@ -683,6 +687,21 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                       }));
                     }
                   })
+                );
+              }
+              if (hitEnrichRateLimit && searchRunSeqRef.current === runSeq) {
+                setLeads((prev) =>
+                  prev.map((l) =>
+                    l.socialEnrichment?.status === 'loading'
+                      ? {
+                          ...l,
+                          socialEnrichment: {
+                            ...l.socialEnrichment,
+                            status: 'idle',
+                          },
+                        }
+                      : l
+                  )
                 );
               }
             } finally {

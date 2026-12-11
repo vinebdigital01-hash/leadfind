@@ -84,6 +84,7 @@ export interface SocialEnrichmentState {
   emails: string[];
   socials: SocialLinks;
   searchSources?: SearchSourceLink[];
+  rateLimited?: boolean;
 }
 
 export type PreScanLeadTarget = 'no_website' | 'no_phone' | 'no_email';
