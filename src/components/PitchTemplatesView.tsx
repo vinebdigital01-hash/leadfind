@@ -9,6 +9,7 @@ import {
 import {
   AGENCY_PITCH_SERVICES,
   buildPitchCopy,
+  getEmailProviderLabel,
 } from '../utils/leadAudit';
 
 interface PitchTemplatesViewProps {
@@ -77,11 +78,7 @@ export const PitchTemplatesView: React.FC<PitchTemplatesViewProps> = ({
             from <strong className="text-slate-800">{agency.agencyName}</strong> ·{' '}
             Email:{' '}
             <strong className="text-slate-800">
-              {agency.emailProvider === 'resend'
-                ? 'Resend API'
-                : agency.emailProvider === 'custom_webhook'
-                  ? 'Webhook API'
-                  : 'Mail App'}
+              {getEmailProviderLabel(agency.emailProvider)}
             </strong>
           </p>
         </div>

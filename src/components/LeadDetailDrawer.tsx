@@ -42,6 +42,7 @@ import {
   AGENCY_PITCH_SERVICES,
   buildPitchCopy,
   calculateLeadScore,
+  getEmailProviderLabel,
   sanitizePhoneForWhatsApp,
 } from '../utils/leadAudit';
 import { LeadEngagementDashboard } from './LeadEngagementDashboard';
@@ -420,7 +421,13 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
           body: customBody,
           leadName: lead.name,
           config: {
+            senderName: agency.senderName || agency.agencyName,
             resendApiKey: agency.resendApiKey,
+            brevoApiKey: agency.brevoApiKey,
+            mailjetApiKey: agency.mailjetApiKey,
+            mailjetApiSecret: agency.mailjetApiSecret,
+            mailtrapApiToken: agency.mailtrapApiToken,
+            smtp2goApiKey: agency.smtp2goApiKey,
             fromEmail: agency.resendFromEmail,
             replyTo: agency.resendReplyTo,
             webhookUrl: agency.emailWebhookUrl,
@@ -444,8 +451,7 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Unable to launch email.');
       }
-      const viaLabel =
-        agency.emailProvider === 'resend' ? 'Resend API' : 'Email Webhook';
+      const viaLabel = getEmailProviderLabel(agency.emailProvider);
       setDispatchNotice({
         type: 'success',
         text: `Email launched via ${viaLabel} (Ref: ${data.messageId || 'sent'})`,
@@ -1481,8 +1487,10 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                         <div className="flex items-center gap-2 text-slate-500">
                           <span className="w-12 shrink-0">From:</span>
                           <span className="text-slate-800 font-medium truncate">
-                            {agency.emailProvider === 'resend' && agency.resendFromEmail
-                              ? `${agency.senderName} <${agency.resendFromEmail}>`
+                            {agency.emailProvider !== 'mailto' && agency.resendFromEmail
+                              ? agency.resendFromEmail.includes('<')
+                                ? agency.resendFromEmail
+                                : `${agency.senderName} <${agency.resendFromEmail}>`
                               : `${agency.senderName} (${agency.agencyName})`}
                           </span>
                         </div>
@@ -1783,11 +1791,9 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                     )}
                     {isSendingEmail
                       ? 'Launching Email...'
-                      : agency.emailProvider === 'resend'
-                        ? 'Launch via Resend API'
-                        : agency.emailProvider === 'custom_webhook'
-                          ? 'Launch via Email API'
-                          : 'Launch Email App'}
+                      : agency.emailProvider === 'mailto'
+                        ? 'Launch Email App'
+                        : `Launch via ${getEmailProviderLabel(agency.emailProvider)}`}
                   </button>
                   {agency.emailProvider !== 'mailto' && (
                     <a

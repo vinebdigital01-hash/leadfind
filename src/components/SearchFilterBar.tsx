@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  CheckSquare,
   ChevronDown,
   Filter,
   Flame,
@@ -8,11 +9,14 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Square,
   X,
 } from 'lucide-react';
 import {
   AuditFiltersState,
+  EmailFilter,
   HoursFilter,
+  ListingPresenceFilter,
   PhoneFilter,
   PipelineFilter,
   PreScanLeadTarget,
@@ -21,6 +25,7 @@ import {
   SearchFiltersState,
   SearchPreset,
   SmartRecipeId,
+  SocialProfilePlatform,
   WebsiteFilter,
 } from '../types/lead';
 import {
@@ -83,9 +88,43 @@ const PRICE_OPTIONS: {
   { value: 'VERY_EXPENSIVE', label: '$$$$' },
 ];
 
-const RECIPE_TABS: { id: SmartRecipeId; label: string; hint: string }[] = [
-  { id: 'all', label: 'All Businesses', hint: 'Every scanned business' },
-  { id: 'no_website', label: 'No Website', hint: 'Missing website URL' },
+const RECIPE_TABS: { id: Exclude<SmartRecipeId, 'all'>; label: string; hint: string }[] = [
+  {
+    id: 'has_email',
+    label: 'Has Email',
+    hint: 'Only businesses with a scraped or discovered email address',
+  },
+  { id: 'no_website', label: 'No Website', hint: 'Missing official website URL' },
+  {
+    id: 'social_only_website',
+    label: 'Social Link Only',
+    hint: 'Website field only links to Instagram, Facebook, WhatsApp, Linktree, etc.',
+  },
+  {
+    id: 'instagram_profile',
+    label: 'Instagram',
+    hint: 'Businesses with a scraped or linked public Instagram profile',
+  },
+  {
+    id: 'facebook_profile',
+    label: 'Facebook',
+    hint: 'Businesses with a scraped or linked public Facebook page',
+  },
+  {
+    id: 'linkedin_profile',
+    label: 'LinkedIn',
+    hint: 'Founders or companies with a scraped or linked public LinkedIn profile',
+  },
+  {
+    id: 'no_gmb',
+    label: 'No GMB Profile',
+    hint: 'Businesses discovered via OpenStreetMap, Justdial, Sulekha, IndiaMART & directories with no Google Business Profile',
+  },
+  {
+    id: 'no_bing_places',
+    label: 'No Bing Places',
+    hint: 'Businesses missing from Bing Places / Bing Maps listings',
+  },
   {
     id: 'gmb_weak',
     label: 'Needs GMB Setup',
@@ -106,6 +145,28 @@ const RECIPE_TABS: { id: SmartRecipeId; label: string; hint: string }[] = [
     id: 'reputation_fix',
     label: 'Reputation Fix',
     hint: 'Rating < 4.0 or < 15 reviews',
+  },
+];
+
+const SOCIAL_PROFILE_OPTIONS: {
+  id: SocialProfilePlatform;
+  label: string;
+  hint: string;
+}[] = [
+  {
+    id: 'instagram',
+    label: 'Instagram',
+    hint: 'Scrape publicly indexed Instagram business profiles & handles (free, no API key)',
+  },
+  {
+    id: 'facebook',
+    label: 'Facebook',
+    hint: 'Scrape publicly indexed Facebook business pages & bio contacts (free, no API key)',
+  },
+  {
+    id: 'linkedin',
+    label: 'LinkedIn',
+    hint: 'Scrape publicly indexed LinkedIn company pages & founder profiles (free, no API key)',
   },
 ];
 
@@ -181,15 +242,52 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
   const handleTogglePreScanTarget = (target: PreScanLeadTarget) => {
     if (!hasUnlimitedPlan) {
       onRequireUpgrade(
-        'Pre-scan lead targeting (No Website, No Phone Number, No Email) lets Pro users pull only matching prospects directly during the scan. Upgrade to unlock.'
+        'Pre-scan multi-select lead targeting (Has Email, No Website, Social Link Only, No GMB Profile, No Bing Places, No Phone, No Email) lets Pro users pull only matching prospects directly during the scan. Upgrade to unlock.'
       );
       return;
     }
     const exists = activeTargetCriteria.includes(target);
-    const next = exists
-      ? activeTargetCriteria.filter((t) => t !== target)
-      : [...activeTargetCriteria, target];
+    let next: PreScanLeadTarget[];
+    if (exists) {
+      next = activeTargetCriteria.filter((t) => t !== target);
+    } else {
+      const cleaned =
+        target === 'has_email'
+          ? activeTargetCriteria.filter((t) => t !== 'no_email')
+          : target === 'no_email'
+            ? activeTargetCriteria.filter((t) => t !== 'has_email')
+            : activeTargetCriteria;
+      next = [...cleaned, target];
+    }
     onChangeSearchFilters({ targetCriteria: next });
+  };
+
+  const activeSocialSources = searchFilters.socialProfileSources ?? [];
+
+  const handleToggleSocialProfileSource = (platform: SocialProfilePlatform) => {
+    const exists = activeSocialSources.includes(platform);
+    const next = exists
+      ? activeSocialSources.filter((p) => p !== platform)
+      : [...activeSocialSources, platform];
+    onChangeSearchFilters({
+      socialProfileSources: next,
+      onlySocialProfiles: next.length === 0 ? false : searchFilters.onlySocialProfiles,
+      ...(next.length > 0 ? { includeMultiSearchEngines: true } : {}),
+    });
+  };
+
+  const handleToggleAuditRecipe = (recipeId: Exclude<SmartRecipeId, 'all'>) => {
+    if (!canUseFilters) {
+      onRequireUpgrade(
+        "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month) to filter results anytime."
+      );
+      return;
+    }
+    const exists = auditFilters.recipes.includes(recipeId);
+    const next = exists
+      ? auditFilters.recipes.filter((r) => r !== recipeId)
+      : [...auditFilters.recipes, recipeId];
+    onChangeAuditFilters({ recipes: next });
   };
 
   return (
@@ -327,17 +425,17 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
             </div>
           </form>
 
-          {/* Pre-Scan Lead Target Selector (Paid Feature) + Multi-Engine Discovery Bar */}
+          {/* Pre-Scan Lead Target Selector (Paid Feature — Multi-Select) + Deep Multi-Source Scraper Bar */}
           <div className="pt-2 border-t border-slate-100 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-medium text-slate-700 whitespace-nowrap">
-                  Lead Target (Before Scan):
+                  Lead Target (Before Scan · Multi-Select):
                 </span>
                 <div
                   className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-lg"
                   role="group"
-                  aria-label="Pre-scan lead target filter"
+                  aria-label="Pre-scan multi-select lead target filter"
                 >
                   <button
                     type="button"
@@ -358,9 +456,10 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
                       <button
                         key={opt.id}
                         type="button"
+                        aria-pressed={isSelected}
                         title={
                           locked
-                            ? 'Pro plan feature: fetch only businesses matching this criterion during the scan'
+                            ? 'Pro plan feature: select one or more criteria to fetch only matching leads during the scan'
                             : opt.hint
                         }
                         onClick={() => handleTogglePreScanTarget(opt.id)}
@@ -372,14 +471,24 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
                               : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                         }`}
                       >
-                        {locked && (
+                        {locked ? (
                           <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                        ) : isSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-white shrink-0" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                         )}
                         <span>{opt.label}</span>
                       </button>
                     );
                   })}
                 </div>
+
+                {hasUnlimitedPlan && activeTargetCriteria.length > 0 && (
+                  <span className="text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md whitespace-nowrap">
+                    {activeTargetCriteria.length} selected
+                  </span>
+                )}
 
                 {hasUnlimitedPlan && activeTargetCriteria.length > 1 && (
                   <div
@@ -392,7 +501,7 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
                       onClick={() =>
                         onChangeSearchFilters({ targetMatchMode: 'any' })
                       }
-                      title="Return businesses matching at least one selected gap (OR)"
+                      title="Return businesses matching at least one selected option (OR)"
                       className={`px-2 py-1 rounded-md font-medium whitespace-nowrap cursor-pointer transition-colors ${
                         searchFilters.targetMatchMode !== 'all'
                           ? 'bg-white text-slate-900 shadow-sm font-semibold'
@@ -406,7 +515,7 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
                       onClick={() =>
                         onChangeSearchFilters({ targetMatchMode: 'all' })
                       }
-                      title="Return businesses missing ALL selected items together (AND)"
+                      title="Return businesses matching ALL selected options together (AND)"
                       className={`px-2 py-1 rounded-md font-medium whitespace-nowrap cursor-pointer transition-colors ${
                         searchFilters.targetMatchMode === 'all'
                           ? 'bg-white text-slate-900 shadow-sm font-semibold'
@@ -419,20 +528,123 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
                 )}
               </div>
 
-              {isEnrichingSocials &&
+              {(isScanning || isEnrichingSocials) &&
                 hasUnlimitedPlan &&
-                activeTargetCriteria.includes('no_email') && (
+                (activeTargetCriteria.includes('has_email') ||
+                  activeTargetCriteria.includes('no_email') ||
+                  activeTargetCriteria.includes('no_gmb') ||
+                  activeTargetCriteria.includes('no_bing_places')) && (
                   <span className="text-[11px] font-medium text-blue-700 whitespace-nowrap">
-                    Filtering out businesses with discovered emails...
+                    {activeTargetCriteria.includes('has_email')
+                      ? 'Scraping websites & directories for verified emails...'
+                      : activeTargetCriteria.includes('no_gmb') ||
+                          activeTargetCriteria.includes('no_bing_places')
+                        ? 'Cross-scraping Overpass, OSM, Directories, Google Maps & Bing Places...'
+                        : 'Filtering out businesses with discovered emails...'}
                   </span>
                 )}
             </div>
 
-            {/* Multi-Engine Discovery Bar */}
+            {/* Free Social Profile Scraper Selector (Instagram · Facebook · LinkedIn — Multi-Select) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-700 whitespace-nowrap">
+                  Scrape Social Profiles (Free · Multi-Select):
+                </span>
+                <div
+                  className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-lg"
+                  role="group"
+                  aria-label="Free multi-select social profile scraper platforms"
+                >
+                  {SOCIAL_PROFILE_OPTIONS.map((opt) => {
+                    const isSelected = activeSocialSources.includes(opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={isSelected}
+                        title={opt.hint}
+                        onClick={() => handleToggleSocialProfileSource(opt.id)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+                          isSelected
+                            ? 'bg-slate-900 text-white shadow-sm font-semibold'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                        }`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-white shrink-0" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeSocialSources.length > 0 && (
+                  <button
+                    type="button"
+                    aria-pressed={Boolean(searchFilters.onlySocialProfiles)}
+                    title="When enabled, scan returns ONLY scraped Instagram, Facebook, or LinkedIn profiles (skips Google Maps)"
+                    onClick={() =>
+                      onChangeSearchFilters({
+                        onlySocialProfiles: !searchFilters.onlySocialProfiles,
+                      })
+                    }
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+                      searchFilters.onlySocialProfiles
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {searchFilters.onlySocialProfiles ? (
+                      <CheckSquare className="w-3.5 h-3.5 text-white shrink-0" />
+                    ) : (
+                      <Square className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    )}
+                    <span>Only Social Profiles</span>
+                  </button>
+                )}
+
+                {activeSocialSources.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeSearchFilters({
+                        socialProfileSources: [],
+                        onlySocialProfiles: false,
+                      })
+                    }
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {isScanning && activeSocialSources.length > 0 && (
+                <span className="text-[11px] font-medium text-blue-700 whitespace-nowrap">
+                  Scraping public{' '}
+                  {activeSocialSources
+                    .map((p) =>
+                      p === 'instagram'
+                        ? 'Instagram'
+                        : p === 'facebook'
+                          ? 'Facebook'
+                          : 'LinkedIn'
+                    )
+                    .join(', ')}{' '}
+                  profiles...
+                </span>
+              )}
+            </div>
+
+            {/* Deep Multi-Source Scraper Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
               <label
                 className="inline-flex items-center gap-2 cursor-pointer select-none"
-                title="Also query Bing Maps, OpenStreetMap, DuckDuckGo & Google Web Search alongside Google Maps Places"
+                title="Deep-scrape OpenStreetMap Overpass, Nominatim, Bing Places, Justdial, Sulekha, IndiaMART, YellowPages, Yelp, Social Pages & Google Web alongside Google Maps"
               >
                 <input
                   type="checkbox"
@@ -445,10 +657,10 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
                   className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                 />
                 <span className="font-medium text-slate-700">
-                  Include Bing Maps &amp; All Search Engines
+                  Deep Multi-Source Scraper (Max Leads)
                 </span>
                 <span className="text-[11px] text-slate-400 hidden sm:inline">
-                  (Google Maps + Bing Maps + DuckDuckGo + Google Web)
+                  (Google Maps + Overpass/OSM + Bing Places + Justdial/Directories + Social &amp; Web)
                 </span>
               </label>
             </div>
@@ -658,42 +870,90 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
 
       {/* Instant Prospecting & Audit Filters */}
       <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 space-y-3">
-        {/* Top Row: Smart Agency Recipes + Toggle */}
+        {/* Top Row: Multi-Select Smart Agency Recipes + Toggle */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-          <div
-            className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start"
-            role="tablist"
-            aria-label="Agency prospecting presets"
-          >
-            {RECIPE_TABS.map((tab) => {
-              const isLockedTab = !canUseFilters && tab.id !== 'all';
-              return (
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start"
+              role="group"
+              aria-label="Multi-select agency prospecting filters"
+            >
+              <button
+                type="button"
+                aria-pressed={auditFilters.recipes.length === 0}
+                onClick={() => onChangeAuditFilters({ recipes: [] })}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  auditFilters.recipes.length === 0
+                    ? 'bg-white text-slate-900 shadow-sm font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                All Businesses
+              </button>
+              {RECIPE_TABS.map((tab) => {
+                const isLockedTab = !canUseFilters;
+                const isSelected =
+                  canUseFilters && auditFilters.recipes.includes(tab.id);
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    title={tab.hint}
+                    aria-pressed={isSelected}
+                    onClick={() => handleToggleAuditRecipe(tab.id)}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+                      isSelected
+                        ? 'bg-slate-900 text-white shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                    }`}
+                  >
+                    {isLockedTab ? (
+                      <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                    ) : isSelected ? (
+                      <CheckSquare className="w-3.5 h-3.5 text-white shrink-0" />
+                    ) : (
+                      <Square className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    )}
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {canUseFilters && auditFilters.recipes.length > 1 && (
+              <div
+                className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg text-[11px]"
+                role="group"
+                aria-label="Multiple filter matching mode"
+              >
                 <button
-                  key={tab.id}
                   type="button"
-                  role="tab"
-                  title={tab.hint}
-                  aria-selected={auditFilters.recipe === tab.id}
-                  onClick={() => {
-                    if (isLockedTab) {
-                      onRequireUpgrade(
-                        "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month) to filter results anytime."
-                      );
-                      return;
-                    }
-                    onChangeAuditFilters({ recipe: tab.id });
-                  }}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1 ${
-                    auditFilters.recipe === tab.id
-                      ? 'bg-white text-slate-900 shadow-sm'
+                  onClick={() =>
+                    onChangeAuditFilters({ recipeMatchMode: 'any' })
+                  }
+                  className={`px-2 py-1 rounded-md font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    auditFilters.recipeMatchMode !== 'all'
+                      ? 'bg-white text-slate-900 shadow-sm font-semibold'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {isLockedTab && <Lock className="w-3 h-3 text-amber-600 shrink-0" />}
-                  {tab.label}
+                  Any (OR)
                 </button>
-              );
-            })}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeAuditFilters({ recipeMatchMode: 'all' })
+                  }
+                  className={`px-2 py-1 rounded-md font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    auditFilters.recipeMatchMode === 'all'
+                      ? 'bg-white text-slate-900 shadow-sm font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All (AND)
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 self-start lg:self-auto">
@@ -857,7 +1117,7 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
 
         {/* Precision Audit Filter Controls */}
         {auditFiltersExpanded && (
-          <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
+          <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-2">
             {/* Instant local keyword filter */}
             <div className="relative">
               <input
@@ -883,6 +1143,47 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
             </div>
 
             <select
+              value={canUseFilters ? auditFilters.listingPresence : 'all'}
+              onChange={(e) => {
+                const val = e.target.value as ListingPresenceFilter;
+                if (!canUseFilters && val !== 'all') {
+                  onRequireUpgrade(
+                    "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month)."
+                  );
+                  return;
+                }
+                onChangeAuditFilters({ listingPresence: val });
+              }}
+              aria-label="Filter by GMB and Bing Places listing status"
+              className="h-9 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-600/20 cursor-pointer"
+            >
+              <option value="all">GMB / Bing: Any</option>
+              <option value="no_gmb">{canUseFilters ? 'No GMB Profile' : '🔒 No GMB Profile (Pro)'}</option>
+              <option value="no_bing_places">{canUseFilters ? 'No Bing Places' : '🔒 No Bing Places (Pro)'}</option>
+              <option value="missing_both">{canUseFilters ? 'Missing Both GMB & Bing' : '🔒 Missing Both (Pro)'}</option>
+            </select>
+
+            <select
+              value={canUseFilters ? auditFilters.email : 'all'}
+              onChange={(e) => {
+                const val = e.target.value as EmailFilter;
+                if (!canUseFilters && val !== 'all') {
+                  onRequireUpgrade(
+                    "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (₹99/week or ₹199/month)."
+                  );
+                  return;
+                }
+                onChangeAuditFilters({ email: val });
+              }}
+              aria-label="Filter by email availability"
+              className="h-9 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-600/20 cursor-pointer"
+            >
+              <option value="all">Email: Any</option>
+              <option value="has_email">{canUseFilters ? 'Has Email Only' : '🔒 Has Email Only (Pro)'}</option>
+              <option value="no_email">{canUseFilters ? 'No Email' : '🔒 No Email (Pro)'}</option>
+            </select>
+
+            <select
               value={canUseFilters ? auditFilters.website : 'all'}
               onChange={(e) => {
                 const val = e.target.value as WebsiteFilter;
@@ -899,7 +1200,8 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
             >
               <option value="all">Website: Any</option>
               <option value="no_website">{canUseFilters ? 'No Website Only' : '🔒 No Website Only (Pro)'}</option>
-              <option value="has_website">{canUseFilters ? 'Has Website Only' : '🔒 Has Website Only (Pro)'}</option>
+              <option value="social_only">{canUseFilters ? 'Social Link Only (IG/FB/WA)' : '🔒 Social Link Only (Pro)'}</option>
+              <option value="has_website">{canUseFilters ? 'Has Official Website' : '🔒 Has Official Website (Pro)'}</option>
             </select>
 
             <select

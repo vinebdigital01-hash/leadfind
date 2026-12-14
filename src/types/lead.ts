@@ -22,15 +22,30 @@ export type LeadStatus =
 
 export type SmartRecipeId =
   | 'all'
+  | 'has_email'
   | 'no_website'
+  | 'social_only_website'
+  | 'no_gmb'
+  | 'no_bing_places'
+  | 'instagram_profile'
+  | 'facebook_profile'
+  | 'linkedin_profile'
   | 'gmb_weak'
   | 'hot_web_leads'
   | 'established_no_site'
   | 'has_gaps'
   | 'reputation_fix';
 
-export type WebsiteFilter = 'all' | 'no_website' | 'has_website';
+export type SocialProfilePlatform = 'instagram' | 'facebook' | 'linkedin';
+
+export type WebsiteFilter = 'all' | 'no_website' | 'social_only' | 'has_website';
 export type PhoneFilter = 'all' | 'has_phone' | 'no_phone';
+export type EmailFilter = 'all' | 'has_email' | 'no_email';
+export type ListingPresenceFilter =
+  | 'all'
+  | 'no_gmb'
+  | 'no_bing_places'
+  | 'missing_both';
 export type HoursFilter = 'all' | 'missing_hours' | 'has_hours';
 export type ReviewRangeFilter = 'all' | '0_10' | '10_50' | '50_plus';
 export type RatingRangeFilter = 'all' | 'under_4' | '4_plus' | 'unrated';
@@ -87,7 +102,14 @@ export interface SocialEnrichmentState {
   rateLimited?: boolean;
 }
 
-export type PreScanLeadTarget = 'no_website' | 'no_phone' | 'no_email';
+export type PreScanLeadTarget =
+  | 'has_email'
+  | 'no_website'
+  | 'social_only_website'
+  | 'no_gmb'
+  | 'no_bing_places'
+  | 'no_phone'
+  | 'no_email';
 export type TargetMatchMode = 'any' | 'all';
 
 export interface SearchFiltersState {
@@ -100,16 +122,21 @@ export interface SearchFiltersState {
   includeServiceArea: boolean;
   appendResults: boolean;
   includeMultiSearchEngines: boolean;
+  socialProfileSources: SocialProfilePlatform[];
+  onlySocialProfiles: boolean;
   targetCriteria: PreScanLeadTarget[];
   targetMatchMode: TargetMatchMode;
 }
 
 export interface AuditFiltersState {
-  recipe: SmartRecipeId;
+  recipes: Exclude<SmartRecipeId, 'all'>[];
+  recipeMatchMode: TargetMatchMode;
   onlyHotProspects: boolean;
   textFilter: string;
   website: WebsiteFilter;
   phone: PhoneFilter;
+  email: EmailFilter;
+  listingPresence: ListingPresenceFilter;
   hours: HoursFilter;
   reviews: ReviewRangeFilter;
   ratingRange: RatingRangeFilter;
@@ -165,13 +192,25 @@ export interface BusinessLead {
   gmbStatus: GmbStatus;
   gmbStatusLabel: string;
   gmbMissingChecks: string[];
+  hasGmbProfile?: boolean;
+  hasBingPlaces?: boolean;
+  socialProfilePlatform?: SocialProfilePlatform | null;
+  socialProfileUrl?: string | null;
+  socialHandle?: string | null;
   discoverySource?: string;
   bingMapsUri?: string | null;
   socialEnrichment?: SocialEnrichmentState;
   discoveredAt: string;
 }
 
-export type EmailProviderType = 'mailto' | 'resend' | 'custom_webhook';
+export type EmailProviderType =
+  | 'mailto'
+  | 'resend'
+  | 'brevo'
+  | 'mailjet'
+  | 'mailtrap'
+  | 'smtp2go'
+  | 'custom_webhook';
 export type WhatsAppProviderType = 'wa_link' | 'meta_cloud' | 'custom_webhook';
 
 export interface AgencyProfile {
@@ -183,6 +222,11 @@ export interface AgencyProfile {
   resendApiKey: string;
   resendFromEmail: string;
   resendReplyTo: string;
+  brevoApiKey: string;
+  mailjetApiKey: string;
+  mailjetApiSecret: string;
+  mailtrapApiToken: string;
+  smtp2goApiKey: string;
   emailWebhookUrl: string;
   emailWebhookToken: string;
   whatsappProvider: WhatsAppProviderType;

@@ -356,7 +356,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       setHasSearched(true);
 
       try {
-        const targetResultLimit = hasUnlimitedPlan ? 40 : 10;
+        const targetResultLimit = hasUnlimitedPlan ? 60 : 10;
         const request: google.maps.places.SearchByTextRequest = {
           textQuery: fullQuery,
           fields: PLACE_FIELDS,
@@ -404,77 +404,97 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               }
             : mapCenter;
 
-        const googlePromise = (async () => {
-          try {
-            const proxyBody: Record<string, unknown> = {
-              textQuery: fullQuery,
-              maxResultCount: targetResultLimit,
-            };
-            if (activeTargets.length > 0) {
-              proxyBody.targetCriteria = activeTargets;
-              proxyBody.targetMatchMode = activeMatchMode;
-            }
-            if (options.includedType) {
-              proxyBody.includedType = options.includedType;
-            }
-            if (activeSearch.minRating !== null) {
-              proxyBody.minRating = activeSearch.minRating;
-            }
-            if (activeSearch.openNow) {
-              proxyBody.openNow = true;
-            }
-            if (options.bounds) {
-              proxyBody.locationRestriction = {
-                rectangle: {
-                  low: { latitude: options.bounds.south, longitude: options.bounds.west },
-                  high: { latitude: options.bounds.north, longitude: options.bounds.east },
-                },
-              };
-            } else if (options.centerBias) {
-              proxyBody.locationBias = {
-                circle: {
-                  center: { latitude: options.centerBias.lat, longitude: options.centerBias.lng },
-                  radius: activeSearch.radiusMeters || 10000,
-                },
-              };
-            } else if (mapCenter) {
-              proxyBody.locationBias = {
-                circle: {
-                  center: { latitude: mapCenter.lat, longitude: mapCenter.lng },
-                  radius: activeSearch.radiusMeters || 10000,
-                },
-              };
-            }
+        const selectedSocialSources = activeSearch.socialProfileSources ?? [];
+        const onlySocialMode =
+          Boolean(activeSearch.onlySocialProfiles) &&
+          selectedSocialSources.length > 0;
 
-            const idToken = await user?.getIdToken();
-            const res = await fetch('/api/places/search-text', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-              },
-              body: JSON.stringify({
-                ...proxyBody,
-                searchToken: authResult.searchToken,
-                tzOffsetMinutes: new Date().getTimezoneOffset(),
-              }),
-            });
-            if (res.ok) {
-              const data = await res.json();
-              if (Array.isArray(data.places)) {
-                return { places: data.places };
+        const googlePromise = onlySocialMode
+          ? Promise.resolve({ places: [], knownGmbNames: [] as string[] })
+          : (async () => {
+              try {
+                const proxyBody: Record<string, unknown> = {
+                  textQuery: fullQuery,
+                  maxResultCount: targetResultLimit,
+                };
+                if (activeTargets.length > 0) {
+                  proxyBody.targetCriteria = activeTargets;
+                  proxyBody.targetMatchMode = activeMatchMode;
+                }
+                if (options.includedType) {
+                  proxyBody.includedType = options.includedType;
+                }
+                if (activeSearch.minRating !== null) {
+                  proxyBody.minRating = activeSearch.minRating;
+                }
+                if (activeSearch.openNow) {
+                  proxyBody.openNow = true;
+                }
+                if (options.bounds) {
+                  proxyBody.locationRestriction = {
+                    rectangle: {
+                      low: { latitude: options.bounds.south, longitude: options.bounds.west },
+                      high: { latitude: options.bounds.north, longitude: options.bounds.east },
+                    },
+                  };
+                } else if (options.centerBias) {
+                  proxyBody.locationBias = {
+                    circle: {
+                      center: { latitude: options.centerBias.lat, longitude: options.centerBias.lng },
+                      radius: activeSearch.radiusMeters || 10000,
+                    },
+                  };
+                } else if (mapCenter) {
+                  proxyBody.locationBias = {
+                    circle: {
+                      center: { latitude: mapCenter.lat, longitude: mapCenter.lng },
+                      radius: activeSearch.radiusMeters || 10000,
+                    },
+                  };
+                }
+
+                const idToken = await user?.getIdToken();
+                const res = await fetch('/api/places/search-text', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+                  },
+                  body: JSON.stringify({
+                    ...proxyBody,
+                    searchToken: authResult.searchToken,
+                    tzOffsetMinutes: new Date().getTimezoneOffset(),
+                  }),
+                });
+                if (res.ok) {
+                  const data = await res.json();
+                  if (Array.isArray(data.places)) {
+                    return {
+                      places: data.places,
+                      knownGmbNames: Array.isArray(data.knownGmbNames)
+                        ? (data.knownGmbNames as string[])
+                        : [],
+                    };
+                  }
+                }
+              } catch (proxyErr) {
+                console.warn('Backend places proxy error, trying client SDK fallback:', proxyErr);
               }
-            }
-          } catch (proxyErr) {
-            console.warn('Backend places proxy error, trying client SDK fallback:', proxyErr);
-          }
 
-          if (placesLib?.Place?.searchByText) {
-            return await placesLib.Place.searchByText(request);
-          }
-          return { places: [] };
-        })();
-        const multiPromise = activeSearch.includeMultiSearchEngines
+              if (placesLib?.Place?.searchByText) {
+                const sdkRes = await placesLib.Place.searchByText(request);
+                return { places: sdkRes.places ?? [], knownGmbNames: [] as string[] };
+              }
+              return { places: [], knownGmbNames: [] as string[] };
+            })();
+
+        const shouldRunMultiEngine =
+          activeSearch.includeMultiSearchEngines ||
+          selectedSocialSources.length > 0 ||
+          activeTargets.includes('no_gmb') ||
+          activeTargets.includes('no_bing_places');
+
+        const multiPromise = shouldRunMultiEngine
           ? searchMultiEngineBusinesses({
               uid: user?.uid,
               searchToken: authResult.searchToken,
@@ -482,11 +502,20 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               locationLabel: options.locationLabel || locationText,
               lat: biasCenter.lat,
               lng: biasCenter.lng,
-              maxResultCount: targetResultLimit,
+              radiusMeters: activeSearch.radiusMeters,
+              maxResultCount: hasUnlimitedPlan ? 100 : 10,
               targetCriteria: activeTargets.length > 0 ? activeTargets : undefined,
               targetMatchMode: activeTargets.length > 0 ? activeMatchMode : undefined,
+              socialProfileSources:
+                selectedSocialSources.length > 0
+                  ? selectedSocialSources
+                  : undefined,
+              onlySocialProfiles: onlySocialMode || undefined,
             })
-          : Promise.resolve<BusinessLead[]>([]);
+          : Promise.resolve<{ leads: BusinessLead[]; bingMatchedNames: string[] }>({
+              leads: [],
+              bingMatchedNames: [],
+            });
 
         const [googleSettled, multiSettled] = await Promise.allSettled([
           googlePromise,
@@ -501,28 +530,48 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           googleSettled.status === 'fulfilled'
             ? googleSettled.value.places ?? []
             : [];
+        const knownGmbNames =
+          googleSettled.status === 'fulfilled'
+            ? googleSettled.value.knownGmbNames ?? []
+            : [];
         const audited = googlePlaces
           .map(auditPlaceToLead)
-          .filter((item: BusinessLead | null): item is BusinessLead => item !== null)
-          .filter((lead: BusinessLead) =>
+          .filter((item: BusinessLead | null): item is BusinessLead => item !== null);
+
+        const multiLeads =
+          multiSettled.status === 'fulfilled' ? multiSettled.value.leads : [];
+        const bingMatchedNames =
+          multiSettled.status === 'fulfilled'
+            ? multiSettled.value.bingMatchedNames
+            : [];
+
+        const mergedPool = mergeMultiEngineLeads(audited, multiLeads, {
+          knownGmbNames,
+          bingMatchedNames,
+        });
+
+        const combinedLeads = mergedPool
+          .filter((lead) =>
             matchesPreScanTargetCriteria(lead, activeTargets, activeMatchMode)
           )
-          .slice(0, hasUnlimitedPlan ? 50 : 10);
-
-        const multiLeads = (
-          multiSettled.status === 'fulfilled' ? multiSettled.value : []
-        ).filter((lead) =>
-          matchesPreScanTargetCriteria(lead, activeTargets, activeMatchMode)
-        );
-
-        const combinedLeads = mergeMultiEngineLeads(audited, multiLeads).slice(
-          0,
-          hasUnlimitedPlan ? 50 : 10
-        );
+          .slice(0, hasUnlimitedPlan ? 120 : 10);
 
         if (combinedLeads.length === 0) {
           setHotLeadBanner(null);
-          if (activeTargets.length > 0) {
+          if (onlySocialMode) {
+            const socialLabels = selectedSocialSources
+              .map((s) =>
+                s === 'instagram'
+                  ? 'Instagram'
+                  : s === 'facebook'
+                    ? 'Facebook'
+                    : 'LinkedIn'
+              )
+              .join(', ');
+            setNoGmbNotice(
+              `No publicly indexed ${socialLabels} profiles matched "${fullQuery}" right now. Try a broader niche keyword, include all 3 platforms, or turn off "Only Social Profiles".`
+            );
+          } else if (activeTargets.length > 0) {
             const targetLabels = activeTargets
               .map(
                 (t) =>
@@ -538,9 +587,9 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
             );
           }
         } else {
-          if (audited.length === 0 && multiLeads.length > 0) {
+          if (!onlySocialMode && audited.length === 0 && multiLeads.length > 0) {
             setNoGmbNotice(
-              `No Google Business Profile matched "${fullQuery}", but ${multiLeads.length} business${multiLeads.length === 1 ? '' : 'es'} surfaced via Bing Maps & Web Search: prime targets to pitch GMB Creation.`
+              `No Google Business Profile matched "${fullQuery}", but ${multiLeads.length} business${multiLeads.length === 1 ? '' : 'es'} surfaced via Bing Maps, Social & Web Search: prime targets to pitch GMB Creation.`
             );
           }
 
@@ -610,6 +659,37 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           }
         }
 
+        // Hydrate any pre-scraped emails & owner info immediately into notesMap
+        const preScrapedWithEmail = preparedLeads.filter(
+          (item) =>
+            item.socialEnrichment?.ownerEmail ||
+            item.socialEnrichment?.email ||
+            (item.socialEnrichment?.emails && item.socialEnrichment.emails.length > 0)
+        );
+        if (preScrapedWithEmail.length > 0) {
+          setNotesMap((prev) => {
+            const next = { ...prev };
+            for (const item of preScrapedWithEmail) {
+              const scrapedEmail =
+                item.socialEnrichment?.ownerEmail ||
+                item.socialEnrichment?.email ||
+                item.socialEnrichment?.emails?.[0];
+              if (!scrapedEmail) continue;
+              const existing = next[item.id];
+              next[item.id] = {
+                ...existing,
+                status: existing?.status ?? 'new',
+                notes: existing?.notes ?? '',
+                ownerName: item.socialEnrichment?.ownerName || existing?.ownerName,
+                ownerEmail: item.socialEnrichment?.ownerEmail || existing?.ownerEmail,
+                customEmail: existing?.customEmail || scrapedEmail,
+                updatedAt: existing?.updatedAt || new Date().toISOString(),
+              };
+            }
+            return next;
+          });
+        }
+
         // Automatically discover emails, owner info & LinkedIn for active search scans
         const targetsToEnrich = preparedLeads.filter(
           (item) => item.socialEnrichment?.status === 'loading'
@@ -649,7 +729,8 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                       socialEnrichment: enrichment,
                     };
                     const stillMatchesTarget =
-                      !runTargets.includes('no_email') ||
+                      (!runTargets.includes('no_email') &&
+                        !runTargets.includes('has_email')) ||
                       matchesPreScanTargetCriteria(
                         updatedLead,
                         runTargets,

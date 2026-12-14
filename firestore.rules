@@ -89,7 +89,9 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerUid', 'agencyName', 'senderName', 'offerSummary', 'emailProvider', 'whatsappProvider', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerUid', 'agencyName', 'senderName', 'offerSummary', 'portfolioUrl',
-          'emailProvider', 'resendApiKey', 'resendFromEmail', 'resendReplyTo', 'emailWebhookUrl', 'emailWebhookToken',
+          'emailProvider', 'resendApiKey', 'resendFromEmail', 'resendReplyTo',
+          'brevoApiKey', 'mailjetApiKey', 'mailjetApiSecret', 'mailtrapApiToken', 'smtp2goApiKey',
+          'emailWebhookUrl', 'emailWebhookToken',
           'whatsappProvider', 'whatsappPhoneNumberId', 'whatsappAccessToken', 'whatsappWebhookUrl', 'whatsappWebhookToken',
           'updatedAt'
         ])
@@ -98,10 +100,15 @@ service cloud.firestore {
         && data.senderName is string && data.senderName.size() <= 120
         && data.offerSummary is string && data.offerSummary.size() <= 300
         && (!('portfolioUrl' in data) || (data.portfolioUrl is string && data.portfolioUrl.size() <= 300))
-        && data.emailProvider in ['mailto', 'resend', 'custom_webhook']
+        && data.emailProvider in ['mailto', 'resend', 'brevo', 'mailjet', 'mailtrap', 'smtp2go', 'custom_webhook']
         && (!('resendApiKey' in data) || (data.resendApiKey is string && data.resendApiKey.size() <= 200))
         && (!('resendFromEmail' in data) || (data.resendFromEmail is string && data.resendFromEmail.size() <= 200))
         && (!('resendReplyTo' in data) || (data.resendReplyTo is string && data.resendReplyTo.size() <= 200))
+        && (!('brevoApiKey' in data) || (data.brevoApiKey is string && data.brevoApiKey.size() <= 250))
+        && (!('mailjetApiKey' in data) || (data.mailjetApiKey is string && data.mailjetApiKey.size() <= 200))
+        && (!('mailjetApiSecret' in data) || (data.mailjetApiSecret is string && data.mailjetApiSecret.size() <= 200))
+        && (!('mailtrapApiToken' in data) || (data.mailtrapApiToken is string && data.mailtrapApiToken.size() <= 250))
+        && (!('smtp2goApiKey' in data) || (data.smtp2goApiKey is string && data.smtp2goApiKey.size() <= 250))
         && (!('emailWebhookUrl' in data) || (data.emailWebhookUrl is string && data.emailWebhookUrl.size() <= 400))
         && (!('emailWebhookToken' in data) || (data.emailWebhookToken is string && data.emailWebhookToken.size() <= 300))
         && data.whatsappProvider in ['wa_link', 'meta_cloud', 'custom_webhook']

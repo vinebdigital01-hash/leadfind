@@ -201,6 +201,47 @@ function scoreEmailLikelihood(email: string, ownerName?: string | null): number 
   return score;
 }
 
+function scoreEmailQuality(email: string, domainHost?: string): number {
+  const [local = '', domain = ''] = email.toLowerCase().split('@');
+  let score = scoreEmailLikelihood(email);
+  if (domainHost) {
+    const cleanHost = domainHost.toLowerCase().replace(/^www\./, '');
+    if (domain === cleanHost || domain.endsWith(`.${cleanHost}`)) {
+      score += 25;
+    }
+  }
+  if (
+    ['info', 'contact', 'hello', 'sales', 'enquiry', 'inquiry', 'office'].includes(
+      local
+    )
+  ) {
+    score += 10;
+  }
+  if (
+    ['privacy', 'legal', 'dpo', 'abuse', 'postmaster', 'webmaster', 'security'].includes(
+      local
+    )
+  ) {
+    score -= 20;
+  }
+  return score;
+}
+
+function decodeCloudflareEmail(hex: string): string | null {
+  const clean = hex.trim();
+  if (!/^[0-9a-fA-F]{6,}$/.test(clean) || clean.length % 2 !== 0) return null;
+  try {
+    const key = parseInt(clean.slice(0, 2), 16);
+    let out = '';
+    for (let i = 2; i < clean.length; i += 2) {
+      out += String.fromCharCode(parseInt(clean.slice(i, i + 2), 16) ^ key);
+    }
+    return out.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function extractSocialsAndEmail(text: string): {
   emails: string[];
   socials: ExtractedSocials;
@@ -258,27 +299,79 @@ function extractSocialsAndEmail(text: string): {
   }
 
   const emailSet: Record<string, true> = {};
+  const addEmailCandidate = (raw: string) => {
+    const cleaned = raw
+      .replace(/^mailto:/i, '')
+      .split('?')[0]
+      .replace(/^[<("'`\s]+|[>)"'`.,;:\s]+$/g, '')
+      .toLowerCase()
+      .trim();
+    if (
+      cleaned &&
+      /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,20}$/.test(cleaned) &&
+      !isNoiseEmail(cleaned)
+    ) {
+      emailSet[cleaned] = true;
+    }
+  };
+
+  // Normalize common HTML entity / URL-encoded @ and . characters before extraction
+  const normalizedText = text
+    .replace(/&#64;|&#x40;|%40/gi, '@')
+    .replace(/&#46;|&#x2e;/gi, '.')
+    .replace(/\\u0040/gi, '@');
+
+  // 1. Decode Cloudflare email-protection spans (data-cfemail / /cdn-cgi/l/email-protection#)
+  const cfMatches =
+    normalizedText.matchAll(
+      /(?:data-cfemail=["']([0-9a-fA-F]{6,})["']|\/cdn-cgi\/l\/email-protection#([0-9a-fA-F]{6,}))/gi
+    );
+  for (const m of cfMatches) {
+    const hex = m[1] || m[2];
+    if (hex) {
+      const decoded = decodeCloudflareEmail(hex);
+      if (decoded) addEmailCandidate(decoded);
+    }
+  }
+
+  // 2. Explicit mailto: links (highest signal)
   const mailtoMatches =
-    text.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi) ??
+    normalizedText.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi) ??
     [];
   for (const m of mailtoMatches) {
-    const addr = m.replace(/^mailto:/i, '').toLowerCase().trim();
-    if (!isNoiseEmail(addr)) {
-      emailSet[addr] = true;
+    addEmailCandidate(m);
+  }
+
+  // 3. JSON-LD "email" fields
+  const ldEmailMatches =
+    normalizedText.matchAll(/"email"\s*:\s*"([^"]{5,120})"/gi);
+  for (const m of ldEmailMatches) {
+    if (m[1]) addEmailCandidate(m[1]);
+  }
+
+  // 4. Plain-text & HTML emails
+  const genericEmails =
+    normalizedText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
+  for (const e of genericEmails) {
+    addEmailCandidate(e);
+  }
+
+  // 5. Common human-readable obfuscated emails: "hello [at] company [dot] com"
+  const obfuscatedMatches = normalizedText.matchAll(
+    /\b([a-zA-Z0-9._%+-]{2,40})\s*(?:\[at\]|\(at\)|\sat\s)\s*([a-zA-Z0-9.-]{2,50})\s*(?:\[dot\]|\(dot\)|\sdot\s)\s*([a-zA-Z]{2,10})\b/gi
+  );
+  for (const m of obfuscatedMatches) {
+    if (m[1] && m[2] && m[3]) {
+      addEmailCandidate(`${m[1]}@${m[2]}.${m[3]}`);
     }
   }
 
-  const genericEmails =
-    text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
-  for (const e of genericEmails) {
-    const lower = e.toLowerCase().trim();
-    if (!isNoiseEmail(lower)) {
-      emailSet[lower] = true;
-    }
-  }
+  const rankedEmails = Object.keys(emailSet)
+    .sort((a, b) => scoreEmailQuality(b) - scoreEmailQuality(a))
+    .slice(0, 12);
 
   return {
-    emails: Object.keys(emailSet).slice(0, 12),
+    emails: rankedEmails,
     socials,
   };
 }
@@ -367,7 +460,7 @@ function extractOwnerCandidateFromHtml(html: string): {
   return { ownerName: null, ownerRole: null };
 }
 
-function discoverInternalContactUrls(baseUrl: URL, html: string): string[] {
+function discoverInternalContactUrls(baseUrl: URL, html: string, maxLinks = 4): string[] {
   const candidates = new Set<string>();
   const hrefRegex = /href=["']([^"']+)["']/gi;
   let match: RegExpExecArray | null;
@@ -382,7 +475,12 @@ function discoverInternalContactUrls(baseUrl: URL, html: string): string[] {
       lower.includes('about') ||
       lower.includes('team') ||
       lower.includes('doctor') ||
-      lower.includes('founder')
+      lower.includes('founder') ||
+      lower.includes('support') ||
+      lower.includes('reach') ||
+      lower.includes('connect') ||
+      lower.includes('impressum') ||
+      lower.includes('privacy')
     ) {
       try {
         const resolved = new URL(href, baseUrl.origin);
@@ -393,7 +491,7 @@ function discoverInternalContactUrls(baseUrl: URL, html: string): string[] {
         // Ignore malformed relative href
       }
     }
-    if (candidates.size >= 3) break;
+    if (candidates.size >= maxLinks) break;
   }
 
   if (candidates.size === 0) {
@@ -402,7 +500,99 @@ function discoverInternalContactUrls(baseUrl: URL, html: string): string[] {
     });
   }
 
-  return Array.from(candidates).slice(0, 3);
+  return Array.from(candidates).slice(0, maxLinks);
+}
+
+async function scrapeEmailsForWebsiteUrl(
+  rawUrl: string,
+  options?: { timeoutMs?: number; maxSubpages?: number }
+): Promise<{
+  reachable: boolean;
+  emails: string[];
+  socials: ExtractedSocials;
+  ownerName: string | null;
+  ownerRole: string | null;
+}> {
+  const emptySocials: ExtractedSocials = {
+    instagram: null,
+    facebook: null,
+    linkedin: null,
+    youtube: null,
+    x: null,
+  };
+  const validUrl = validatePublicHttpUrl(rawUrl);
+  if (!validUrl) {
+    return { reachable: false, emails: [], socials: emptySocials, ownerName: null, ownerRole: null };
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 3200;
+  const maxSubpages = options?.maxSubpages ?? 2;
+  const homeHtml = await fetchUrlWithTimeout(validUrl.toString(), timeoutMs);
+  if (!homeHtml) {
+    return { reachable: false, emails: [], socials: emptySocials, ownerName: null, ownerRole: null };
+  }
+
+  const emailSet = new Set<string>();
+  const homeExtracted = extractSocialsAndEmail(homeHtml);
+  homeExtracted.emails.forEach((e) => emailSet.add(e));
+  const socials: ExtractedSocials = { ...homeExtracted.socials };
+  const homeOwner = extractOwnerCandidateFromHtml(homeHtml);
+  let ownerName = homeOwner.ownerName;
+  let ownerRole = homeOwner.ownerRole;
+
+  // If homepage didn't expose an email yet, check discovered /contact & /about subpages
+  if (emailSet.size === 0 && maxSubpages > 0) {
+    const subUrls = discoverInternalContactUrls(validUrl, homeHtml, maxSubpages);
+    const subHtmls = await Promise.all(
+      subUrls.map((u) => fetchUrlWithTimeout(u, Math.min(timeoutMs, 2600)))
+    );
+    for (const html of subHtmls) {
+      if (!html) continue;
+      const subData = extractSocialsAndEmail(html);
+      subData.emails.forEach((e) => emailSet.add(e));
+      if (!socials.instagram && subData.socials.instagram) socials.instagram = subData.socials.instagram;
+      if (!socials.facebook && subData.socials.facebook) socials.facebook = subData.socials.facebook;
+      if (!socials.linkedin && subData.socials.linkedin) socials.linkedin = subData.socials.linkedin;
+      if (!socials.youtube && subData.socials.youtube) socials.youtube = subData.socials.youtube;
+      if (!socials.x && subData.socials.x) socials.x = subData.socials.x;
+      if (!ownerName) {
+        const subOwner = extractOwnerCandidateFromHtml(html);
+        if (subOwner.ownerName) {
+          ownerName = subOwner.ownerName;
+          ownerRole = subOwner.ownerRole;
+        }
+      }
+    }
+  }
+
+  const domainHost = validUrl.hostname.replace(/^www\./, '');
+  const emails = Array.from(emailSet)
+    .sort((a, b) => scoreEmailQuality(b, domainHost) - scoreEmailQuality(a, domainHost))
+    .slice(0, 8);
+
+  return {
+    reachable: true,
+    emails,
+    socials,
+    ownerName,
+    ownerRole,
+  };
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let idx = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      const current = items[idx++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
 }
 
 async function fetchUrlWithTimeout(url: string, timeoutMs = 4500): Promise<string> {
@@ -4782,13 +4972,41 @@ export function createApiApp(): express.Express {
     'linkedin.com',
     'x.com',
     'twitter.com',
+    'tiktok.com',
+    'threads.net',
+    'threads.com',
+    'pinterest.com',
+    'pin.it',
+    'snapchat.com',
+    't.me',
+    'telegram.me',
+    'telegram.org',
     'justdial.com',
     'indiamart.com',
     'sulekha.com',
     'yelp.com',
   ];
 
-  type PreScanTargetServer = 'no_website' | 'no_phone' | 'no_email';
+  type PreScanTargetServer =
+    | 'has_email'
+    | 'no_website'
+    | 'social_only_website'
+    | 'no_gmb'
+    | 'no_bing_places'
+    | 'no_phone'
+    | 'no_email';
+
+  const isSocialOnlyWebsiteUrl = (url?: string | null): boolean => {
+    if (!url || !url.trim()) return false;
+    try {
+      const normalized = url.trim().startsWith('http') ? url.trim() : `https://${url.trim()}`;
+      const parsed = new URL(normalized);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      return SOCIAL_ONLY_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+    } catch {
+      return false;
+    }
+  };
 
   const isOfficialWebsiteUrl = (url?: string | null): boolean => {
     if (!url || !url.trim()) return false;
@@ -4807,7 +5025,15 @@ export function createApiApp(): express.Express {
 
   const sanitizePreScanTargets = (raw: unknown): PreScanTargetServer[] => {
     if (!Array.isArray(raw)) return [];
-    const allowed = new Set<PreScanTargetServer>(['no_website', 'no_phone', 'no_email']);
+    const allowed = new Set<PreScanTargetServer>([
+      'has_email',
+      'no_website',
+      'social_only_website',
+      'no_gmb',
+      'no_bing_places',
+      'no_phone',
+      'no_email',
+    ]);
     const out: PreScanTargetServer[] = [];
     for (const item of raw) {
       if (typeof item === 'string' && allowed.has(item as PreScanTargetServer)) {
@@ -4946,8 +5172,72 @@ export function createApiApp(): express.Express {
         if (!nextPageToken || batch.length === 0) break;
       }
 
-      const filteredPlaces =
-        activeTargets.length === 0
+      // Extract known GMB names so the frontend can accurately verify which multi-engine leads have NO GMB profile
+      const knownGmbNames = allPlaces
+        .map((p) => {
+          const dn = p.displayName as { text?: string } | string | undefined;
+          return typeof dn === 'string' ? dn : dn?.text || '';
+        })
+        .filter((n) => n.trim().length > 1);
+
+      const excludeGooglePlacesBecauseNoGmb =
+        (matchMode === 'all' && activeTargets.includes('no_gmb')) ||
+        (activeTargets.length === 1 && activeTargets[0] === 'no_gmb');
+
+      // Pre-scan Email Scraper: when user targets "Has Email (Scraped)", scrape websites concurrently BEFORE returning leads
+      const wantsScrapedEmails =
+        !excludeGooglePlacesBecauseNoGmb && activeTargets.includes('has_email');
+      if (wantsScrapedEmails) {
+        const scrapeCandidates = allPlaces
+          .filter((place) => {
+            const site = typeof place.websiteUri === 'string' ? place.websiteUri.trim() : '';
+            if (!site) return false;
+            if (matchMode === 'all') {
+              const natPhone =
+                typeof place.nationalPhoneNumber === 'string'
+                  ? place.nationalPhoneNumber.trim()
+                  : '';
+              const intlPhone =
+                typeof place.internationalPhoneNumber === 'string'
+                  ? place.internationalPhoneNumber.trim()
+                  : '';
+              if (activeTargets.includes('no_phone') && Boolean(natPhone || intlPhone)) {
+                return false;
+              }
+              if (activeTargets.includes('no_website') && isOfficialWebsiteUrl(site)) {
+                return false;
+              }
+              if (
+                activeTargets.includes('social_only_website') &&
+                !isSocialOnlyWebsiteUrl(site)
+              ) {
+                return false;
+              }
+            }
+            return true;
+          })
+          .slice(0, 30);
+
+        await runWithConcurrency(scrapeCandidates, 6, async (place) => {
+          const site = typeof place.websiteUri === 'string' ? place.websiteUri.trim() : '';
+          if (!site) return;
+          const scraped = await scrapeEmailsForWebsiteUrl(site, {
+            timeoutMs: 3000,
+            maxSubpages: 2,
+          });
+          if (scraped.emails.length > 0) {
+            place.scrapedEmails = scraped.emails;
+            place.scrapedSocials = scraped.socials;
+            place.scrapedWebsiteReachable = scraped.reachable;
+            if (scraped.ownerName) place.scrapedOwnerName = scraped.ownerName;
+            if (scraped.ownerRole) place.scrapedOwnerRole = scraped.ownerRole;
+          }
+        });
+      }
+
+      const filteredPlaces = excludeGooglePlacesBecauseNoGmb
+        ? []
+        : activeTargets.length === 0
           ? allPlaces
           : allPlaces.filter((place) => {
               const websiteUri =
@@ -4962,9 +5252,23 @@ export function createApiApp(): express.Express {
                   : '';
               const hasPhone = Boolean(natPhone || intlPhone);
               const hasOfficialSite = isOfficialWebsiteUrl(websiteUri);
+              const hasSocialOnlySite = isSocialOnlyWebsiteUrl(websiteUri);
+              const scrapedEmails = Array.isArray(place.scrapedEmails)
+                ? (place.scrapedEmails as string[])
+                : [];
+              const hasScrapedEmail = scrapedEmails.length > 0;
 
               if (matchMode === 'all') {
+                if (activeTargets.includes('has_email') && !hasScrapedEmail) {
+                  return false;
+                }
                 if (activeTargets.includes('no_website') && hasOfficialSite) {
+                  return false;
+                }
+                if (
+                  activeTargets.includes('social_only_website') &&
+                  !hasSocialOnlySite
+                ) {
                   return false;
                 }
                 if (activeTargets.includes('no_phone') && hasPhone) {
@@ -4973,19 +5277,25 @@ export function createApiApp(): express.Express {
                 return true;
               }
 
-              // For OR matching including no_email, keep candidates until enrichment checks public emails
-              if (activeTargets.includes('no_email')) {
+              // For OR matching including no_email or no_bing_places, keep candidates until cross-check/enrichment finishes
+              if (
+                activeTargets.includes('no_email') ||
+                activeTargets.includes('no_bing_places')
+              ) {
                 return true;
               }
 
               return activeTargets.some((target) => {
+                if (target === 'has_email') return hasScrapedEmail;
                 if (target === 'no_website') return !hasOfficialSite;
+                if (target === 'social_only_website') return hasSocialOnlySite;
+                if (target === 'no_gmb') return false;
                 if (target === 'no_phone') return !hasPhone;
                 return true;
               });
             });
 
-      res.json({ places: filteredPlaces.slice(0, targetTotal) });
+      res.json({ places: filteredPlaces.slice(0, targetTotal), knownGmbNames });
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }
@@ -5004,27 +5314,54 @@ export function createApiApp(): express.Express {
       locationLabel,
       lat,
       lng,
+      radiusMeters,
       tzOffsetMinutes,
       maxResultCount,
       targetCriteria,
       targetMatchMode,
+      socialProfileSources,
+      onlySocialProfiles,
     } = req.body as {
       searchToken?: string;
       query?: string;
       locationLabel?: string;
       lat?: number | null;
       lng?: number | null;
+      radiusMeters?: number;
       tzOffsetMinutes?: number;
       maxResultCount?: number;
       targetCriteria?: unknown;
       targetMatchMode?: string;
+      socialProfileSources?: unknown;
+      onlySocialProfiles?: boolean;
     };
+    type SocialProfilePlatformServer = 'instagram' | 'facebook' | 'linkedin';
+    const ALLOWED_SOCIAL_PLATFORMS = new Set<SocialProfilePlatformServer>([
+      'instagram',
+      'facebook',
+      'linkedin',
+    ]);
+    const selectedSocialProfiles: SocialProfilePlatformServer[] = Array.isArray(
+      socialProfileSources
+    )
+      ? Array.from(
+          new Set(
+            socialProfileSources.filter(
+              (p): p is SocialProfilePlatformServer =>
+                typeof p === 'string' &&
+                ALLOWED_SOCIAL_PLATFORMS.has(p as SocialProfilePlatformServer)
+            )
+          )
+        )
+      : [];
+    const onlySocialMode =
+      Boolean(onlySocialProfiles) && selectedSocialProfiles.length > 0;
     const resolvedUid = verifiedUser.uid;
     const isPaidUser = Boolean(await getActiveSubscriptionAsync(resolvedUid, verifiedUser.idToken));
     const activeTargets = isPaidUser ? sanitizePreScanTargets(targetCriteria) : [];
     const matchMode: 'any' | 'all' = targetMatchMode === 'all' ? 'all' : 'any';
     const targetMaxLeads = isPaidUser
-      ? Math.min(Math.max(10, Number(maxResultCount) || 40), 40)
+      ? Math.min(Math.max(10, Number(maxResultCount) || 85), 100)
       : 10;
     if (!verifySearchTokenForUid(searchToken, resolvedUid, { consume: true, scope: 'search' })) {
       const tzNorm = normalizeTzOffsetMinutes(tzOffsetMinutes);
@@ -5156,33 +5493,259 @@ export function createApiApp(): express.Express {
       phone?: string | null;
       website?: string | null;
       ownerName?: string | null;
+      ownerRole?: string | null;
       ownerEmail?: string | null;
       email?: string | null;
       rating?: number | null;
       reviewCount?: number;
       sourceEngine?: string;
       sourceUrl?: string | null;
+      hasBingPlaces?: boolean;
+      socialProfilePlatform?: SocialProfilePlatformServer | null;
+      socialProfileUrl?: string | null;
+      socialHandle?: string | null;
     }
 
+    const decodeHtmlText = (raw: string): string =>
+      raw
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&#39;|&#x27;/gi, "'")
+        .replace(/&quot;/gi, '"')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&middot;|&#8226;|&bull;/gi, '·')
+        .replace(/&ndash;|&mdash;/gi, '-')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const decodeBingClickUrl = (rawUrl: string): string => {
+      try {
+        const parsed = new URL(rawUrl);
+        if (
+          parsed.hostname.toLowerCase().endsWith('bing.com') &&
+          parsed.pathname.startsWith('/ck/')
+        ) {
+          const uParam = parsed.searchParams.get('u');
+          if (uParam && uParam.startsWith('a1') && uParam.length > 4) {
+            const b64 = uParam.slice(2).replace(/-/g, '+').replace(/_/g, '/');
+            const decoded = Buffer.from(b64, 'base64').toString('utf8').trim();
+            if (validatePublicHttpUrl(decoded)) {
+              return decoded;
+            }
+          }
+        }
+      } catch {
+        // Fallback to raw URL
+      }
+      return rawUrl;
+    };
+
+    const parseSocialProfileUrl = (
+      rawUrl: string | null | undefined
+    ): {
+      platform: SocialProfilePlatformServer;
+      canonicalUrl: string;
+      handle: string;
+      isPerson: boolean;
+    } | null => {
+      if (!rawUrl || typeof rawUrl !== 'string') return null;
+      const decodedUrl = decodeBingClickUrl(rawUrl.trim());
+      const valid = validatePublicHttpUrl(decodedUrl);
+      if (!valid) return null;
+      const host = valid.hostname.toLowerCase().replace(/^www\./, '');
+      const segments = valid.pathname
+        .split('/')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      if (host === 'instagram.com' || host.endsWith('.instagram.com') || host === 'instagr.am') {
+        const seg0 = (segments[0] || '').toLowerCase();
+        const blockedIg = new Set([
+          'p',
+          'reel',
+          'reels',
+          'stories',
+          'explore',
+          'tags',
+          'accounts',
+          'directory',
+          'about',
+          'legal',
+          'tv',
+          'channel',
+          'api',
+          'direct',
+          'developer',
+          'blog',
+          'press',
+          'privacy',
+          'terms',
+          'lite',
+          'download',
+          'popular',
+        ]);
+        if (!seg0 || blockedIg.has(seg0) || !/^[a-z0-9._]{2,35}$/i.test(seg0)) {
+          return null;
+        }
+        const canonical = `https://www.instagram.com/${seg0}/`;
+        if (!validatePublicHttpUrl(canonical)) return null;
+        return {
+          platform: 'instagram',
+          canonicalUrl: canonical,
+          handle: `@${seg0}`,
+          isPerson: false,
+        };
+      }
+
+      if (
+        host === 'facebook.com' ||
+        host.endsWith('.facebook.com') ||
+        host === 'fb.com' ||
+        host === 'fb.me'
+      ) {
+        let slug = segments[0] || '';
+        if ((slug.toLowerCase() === 'pg' || slug.toLowerCase() === 'pages') && segments[1]) {
+          slug = segments[1];
+        }
+        const lowerSlug = slug.toLowerCase();
+        const blockedFb = new Set([
+          'posts',
+          'videos',
+          'photos',
+          'groups',
+          'events',
+          'watch',
+          'reel',
+          'reels',
+          'share',
+          'sharer',
+          'sharer.php',
+          'hashtag',
+          'login',
+          'help',
+          'policies',
+          'privacy',
+          'marketplace',
+          'gaming',
+          'public',
+          'people',
+          'search',
+          'story.php',
+          'permalink.php',
+          'profile.php',
+          'dialog',
+          'plugins',
+          'business',
+          'ads',
+          'developers',
+          'about',
+          'terms',
+          'legal',
+          'directory',
+          'media',
+        ]);
+        if (
+          !slug ||
+          blockedFb.has(lowerSlug) ||
+          lowerSlug.endsWith('.php') ||
+          slug.length < 2 ||
+          slug.length > 65
+        ) {
+          return null;
+        }
+        const canonical = `https://www.facebook.com/${slug}/`;
+        if (!validatePublicHttpUrl(canonical)) return null;
+        return {
+          platform: 'facebook',
+          canonicalUrl: canonical,
+          handle: `@${slug}`,
+          isPerson: false,
+        };
+      }
+
+      if (host === 'linkedin.com' || host.endsWith('.linkedin.com')) {
+        const seg0 = (segments[0] || '').toLowerCase();
+        const seg1 = segments[1] || '';
+        if (
+          (seg0 === 'in' || seg0 === 'company') &&
+          seg1 &&
+          seg1.toLowerCase() !== 'dir' &&
+          seg1.length >= 2 &&
+          seg1.length <= 80
+        ) {
+          const canonical = `https://www.linkedin.com/${seg0}/${seg1}/`;
+          if (!validatePublicHttpUrl(canonical)) return null;
+          return {
+            platform: 'linkedin',
+            canonicalUrl: canonical,
+            handle: `${seg0}/${seg1}`,
+            isPerson: seg0 === 'in',
+          };
+        }
+        return null;
+      }
+
+      return null;
+    };
+
     const collected: RawMultiLead[] = [];
-    const seenNames = new Set<string>();
+    const byNormName = new Map<string, number>();
+    const bingMatchedNameSet = new Set<string>();
     const addCandidate = (item: RawMultiLead) => {
-      const cleanName = (item.name || '').trim();
-      if (!cleanName || cleanName.length < 2) return;
+      const cleanName = (item.name || '').replace(/\s+/g, ' ').trim();
+      if (!cleanName || cleanName.length < 2 || cleanName.length > 95) return;
       const norm = cleanName.toLowerCase().replace(/[^a-z0-9]/g, '');
-      if (!norm || seenNames.has(norm)) return;
-      seenNames.add(norm);
+      if (!norm || norm.length < 2) return;
+      if (item.hasBingPlaces) {
+        bingMatchedNameSet.add(cleanName);
+      }
+      const existingIdx = byNormName.get(norm);
+      if (existingIdx !== undefined) {
+        const cur = collected[existingIdx];
+        collected[existingIdx] = {
+          ...cur,
+          phone: cur.phone || item.phone || null,
+          website: cur.website || item.website || null,
+          email: cur.email || item.email || null,
+          ownerEmail: cur.ownerEmail || item.ownerEmail || null,
+          ownerName: cur.ownerName || item.ownerName || null,
+          ownerRole: cur.ownerRole || item.ownerRole || null,
+          lat: cur.lat ?? item.lat ?? null,
+          lng: cur.lng ?? item.lng ?? null,
+          hasBingPlaces: Boolean(cur.hasBingPlaces || item.hasBingPlaces),
+          socialProfilePlatform:
+            cur.socialProfilePlatform || item.socialProfilePlatform || null,
+          socialProfileUrl: cur.socialProfileUrl || item.socialProfileUrl || null,
+          socialHandle: cur.socialHandle || item.socialHandle || null,
+        };
+        return;
+      }
+      byNormName.set(norm, collected.length);
       collected.push({ ...item, name: cleanName });
     };
 
-    // 1. Gemini Live Google Search Grounding across Bing Maps, directories & web results
+    const clampedRadius = Math.max(
+      1500,
+      Math.min(20000, Number(radiusMeters) || 8000)
+    );
+
+    // 1. Gemini Live Google Search Grounding across Bing Maps, directories, social profiles & web results
     let searchGroundingLimited = Date.now() < googleSearchCooldownUntil;
     const geminiDiscoveryTask = async () => {
       if (!ai || Date.now() < googleSearchCooldownUntil) return;
       try {
-        const geminiCount = isPaidUser ? 20 : 8;
+        const geminiCount = isPaidUser ? 30 : 8;
         const targetDescriptions: Record<PreScanTargetServer, string> = {
+          has_email: 'businesses that have a real, publicly verifiable contact email address',
           no_website: 'businesses that have NO official website (missing website or only Instagram/Facebook/Justdial)',
+          social_only_website:
+            'businesses whose website field links ONLY to a social media page (Instagram, Facebook, WhatsApp, Linktree, YouTube, LinkedIn, TikTok, or X/Twitter) instead of an official domain website',
+          no_gmb:
+            'local businesses listed on Justdial, Sulekha, IndiaMART, YellowPages, Facebook, Instagram, or OpenStreetMap that do NOT have a Google Business Profile / Google Maps listing yet',
+          no_bing_places:
+            'local businesses that are NOT listed on Bing Places / Bing Maps yet',
           no_phone: 'businesses that have NO public phone number listed',
           no_email: 'businesses that have NO public contact email listed',
         };
@@ -5190,10 +5753,15 @@ export function createApiApp(): express.Express {
           activeTargets.length > 0
             ? `TARGETING PRIORITY (${matchMode === 'all' ? 'MUST satisfy ALL' : 'match ANY of these'}): Focus specifically on ${activeTargets.map((t) => targetDescriptions[t]).join(matchMode === 'all' ? ' AND ' : ' OR ')}.\n`
             : '';
-        const prompt =
-          `Search across Bing Maps, Google Web Search, YellowPages, Justdial, Yelp, and local business directories for up to ${geminiCount} real "${trimmedQuery}" businesses in "${trimmedLoc || 'nearby area'}".\n` +
+        const socialNamesMap: Record<SocialProfilePlatformServer, string> = {
+          instagram: 'Instagram business profiles (instagram.com/<handle>)',
+          facebook: 'Facebook business pages (facebook.com/<page>)',
+          linkedin: 'LinkedIn company pages & founder profiles (linkedin.com/company/<slug> or linkedin.com/in/<slug>)',
+        };
+        const socialOnlyPrompt =
+          `Search publicly indexed ${selectedSocialProfiles.map((p) => socialNamesMap[p]).join(', ')} for up to ${geminiCount} real "${trimmedQuery}" businesses or founders in "${trimmedLoc || 'nearby area'}".\n` +
           targetGuidance +
-          `Focus especially on finding local businesses, their owners/founders if listed, public contact emails, phone numbers, addresses, and whether they have an official website or not.\n` +
+          `Return ONLY real, publicly indexed profiles with their exact canonical profile URL in "sourceUrl" (and in "website" if they have no separate official website), plus any publicly visible bio email, phone number, owner/founder name, and handle.\n` +
           `Return ONLY a JSON array of objects:\n` +
           `[\n` +
           `  {\n` +
@@ -5203,6 +5771,29 @@ export function createApiApp(): express.Express {
           `    "phone": string | null,\n` +
           `    "website": string | null,\n` +
           `    "ownerName": string | null,\n` +
+          `    "ownerRole": string | null,\n` +
+          `    "ownerEmail": string | null,\n` +
+          `    "email": string | null,\n` +
+          `    "sourceEngine": "Instagram Profile" | "Facebook Page" | "LinkedIn Profile" | "LinkedIn Company",\n` +
+          `    "sourceUrl": string\n` +
+          `  }\n` +
+          `]\n` +
+          `Never invent handles, URLs, phone numbers, or emails. Set fields to null if not publicly visible.`;
+
+        const generalPrompt =
+          `Search across Justdial, Sulekha, IndiaMART, YellowPages, Yelp, Facebook Pages, Instagram, LinkedIn, Bing Maps, and local directories for up to ${geminiCount} real "${trimmedQuery}" businesses in "${trimmedLoc || 'nearby area'}".\n` +
+          targetGuidance +
+          `Focus especially on finding real local businesses (including smaller neighborhood businesses missing from Google Maps or Bing Places), their owners/founders if listed, public contact emails, phone numbers, addresses, and websites or social links.\n` +
+          `Return ONLY a JSON array of objects:\n` +
+          `[\n` +
+          `  {\n` +
+          `    "name": string,\n` +
+          `    "category": string,\n` +
+          `    "address": string,\n` +
+          `    "phone": string | null,\n` +
+          `    "website": string | null,\n` +
+          `    "ownerName": string | null,\n` +
+          `    "ownerRole": string | null,\n` +
           `    "ownerEmail": string | null,\n` +
           `    "email": string | null,\n` +
           `    "rating": number | null,\n` +
@@ -5215,7 +5806,7 @@ export function createApiApp(): express.Express {
 
         const gRes = await ai.models.generateContent({
           model: 'gemini-4-hydrogen',
-          contents: prompt,
+          contents: onlySocialMode ? socialOnlyPrompt : generalPrompt,
           config: {
             tools: [{ googleSearch: {} }],
           },
@@ -5224,7 +5815,36 @@ export function createApiApp(): express.Express {
         const parsed = extractJsonArrayFromText<RawMultiLead>(gRes.text ?? '');
         parsed.forEach((entry) => {
           if (entry && typeof entry.name === 'string') {
-            addCandidate(entry);
+            const parsedSocial =
+              parseSocialProfileUrl(entry.socialProfileUrl) ||
+              parseSocialProfileUrl(entry.sourceUrl) ||
+              parseSocialProfileUrl(entry.website);
+            if (
+              onlySocialMode &&
+              (!parsedSocial || !selectedSocialProfiles.includes(parsedSocial.platform))
+            ) {
+              return;
+            }
+            addCandidate({
+              ...entry,
+              website: entry.website || parsedSocial?.canonicalUrl || null,
+              sourceUrl: parsedSocial?.canonicalUrl || entry.sourceUrl || null,
+              socialProfilePlatform: parsedSocial?.platform ?? null,
+              socialProfileUrl: parsedSocial?.canonicalUrl ?? null,
+              socialHandle: parsedSocial?.handle ?? null,
+              sourceEngine: parsedSocial
+                ? parsedSocial.platform === 'instagram'
+                  ? 'Instagram Profile'
+                  : parsedSocial.platform === 'facebook'
+                    ? 'Facebook Page'
+                    : parsedSocial.isPerson
+                      ? 'LinkedIn Profile'
+                      : 'LinkedIn Company'
+                : entry.sourceEngine,
+              hasBingPlaces:
+                typeof entry.sourceEngine === 'string' &&
+                entry.sourceEngine.toLowerCase().includes('bing'),
+            });
           }
         });
       } catch (err) {
@@ -5235,14 +5855,199 @@ export function createApiApp(): express.Express {
       }
     };
 
-    // 2. OpenStreetMap / Nominatim local map POIs (captures businesses listed on OpenStreetMap/Bing maps without GMB)
-    const osmTask = async () => {
+    // 2. OpenStreetMap Overpass API Radius Scraper (huge pool of local POIs, many without GMB/Bing!)
+    const overpassTask = async () => {
+      if (
+        typeof lat !== 'number' ||
+        typeof lng !== 'number' ||
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng)
+      ) {
+        return;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
       try {
-        const osmLimit = isPaidUser ? 15 : 6;
+        const qLower = trimmedQuery.toLowerCase();
+        const tagClauses: string[] = [];
+        const addTag = (k: string, v: string) => {
+          tagClauses.push(
+            `node["${k}"="${v}"]["name"](around:${clampedRadius},${lat.toFixed(5)},${lng.toFixed(5)});`,
+            `way["${k}"="${v}"]["name"](around:${clampedRadius},${lat.toFixed(5)},${lng.toFixed(5)});`
+          );
+        };
+
+        if (/\b(dentist|dental)\b/.test(qLower)) {
+          addTag('amenity', 'dentist');
+          addTag('healthcare', 'dentist');
+        } else if (/\b(doctor|clinic|medical|hospital|physician)\b/.test(qLower)) {
+          addTag('amenity', 'clinic');
+          addTag('amenity', 'doctors');
+          addTag('healthcare', 'clinic');
+        } else if (/\b(restaurant|food|dining|bistro|dhaba|biryani|pizza)\b/.test(qLower)) {
+          addTag('amenity', 'restaurant');
+          addTag('amenity', 'fast_food');
+        } else if (/\b(bakery|cafe|coffee|cake|sweet)\b/.test(qLower)) {
+          addTag('shop', 'bakery');
+          addTag('amenity', 'cafe');
+          addTag('shop', 'confectionery');
+        } else if (/\b(salon|spa|beauty|parlour|parlor|barber|hair)\b/.test(qLower)) {
+          addTag('shop', 'beauty');
+          addTag('shop', 'hairdresser');
+        } else if (/\b(gym|fitness|yoga|crossfit)\b/.test(qLower)) {
+          addTag('leisure', 'fitness_centre');
+          addTag('leisure', 'sports_centre');
+        } else if (/\b(hotel|resort|lodge|stay|guest house|hostel)\b/.test(qLower)) {
+          addTag('tourism', 'hotel');
+          addTag('tourism', 'guest_house');
+        } else if (/\b(pharmacy|chemist|drugstore|medical store)\b/.test(qLower)) {
+          addTag('amenity', 'pharmacy');
+        } else if (/\b(lawyer|attorney|advocate|law firm|legal)\b/.test(qLower)) {
+          addTag('office', 'lawyer');
+        } else if (/\b(accountant|accounting|ca|tax|audit)\b/.test(qLower)) {
+          addTag('office', 'accountant');
+          addTag('office', 'tax_advisor');
+        } else if (/\b(real estate|property|broker|realtor)\b/.test(qLower)) {
+          addTag('office', 'estate_agent');
+        } else if (/\b(auto|car|garage|mechanic|motor|tyre|tire)\b/.test(qLower)) {
+          addTag('shop', 'car_repair');
+          addTag('shop', 'car');
+        } else if (/\b(plumber|plumbing)\b/.test(qLower)) {
+          addTag('craft', 'plumber');
+        } else if (/\b(electrician|electrical)\b/.test(qLower)) {
+          addTag('craft', 'electrician');
+          addTag('shop', 'electronics');
+        } else if (/\b(roof|roofing|contractor|builder|interior)\b/.test(qLower)) {
+          addTag('craft', 'roofer');
+          addTag('office', 'architect');
+          addTag('office', 'company');
+        } else if (/\b(vet|veterinary|pet)\b/.test(qLower)) {
+          addTag('amenity', 'veterinary');
+          addTag('shop', 'pet');
+        } else if (/\b(clothing|boutique|apparel|fashion|garment|tailor)\b/.test(qLower)) {
+          addTag('shop', 'clothes');
+          addTag('shop', 'boutique');
+        } else if (/\b(florist|flower|event)\b/.test(qLower)) {
+          addTag('shop', 'florist');
+        } else if (/\b(jewel|gold|diamond)\b/.test(qLower)) {
+          addTag('shop', 'jewelry');
+        } else if (/\b(school|coaching|tuition|institute|academy)\b/.test(qLower)) {
+          addTag('amenity', 'school');
+          addTag('amenity', 'college');
+        } else if (/\b(hardware|paint|furniture|decor)\b/.test(qLower)) {
+          addTag('shop', 'hardware');
+          addTag('shop', 'furniture');
+        }
+
+        // Safe alphanumeric keyword fallback matching OSM business names directly
+        const safeRegexToken = trimmedQuery
+          .replace(/[^a-zA-Z0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .split(' ')
+          .filter((w) => w.length >= 3)
+          .slice(0, 2)
+          .join('.*');
+        if (safeRegexToken && safeRegexToken.length >= 3) {
+          tagClauses.push(
+            `node["name"~"${safeRegexToken}",i](around:${clampedRadius},${lat.toFixed(5)},${lng.toFixed(5)});`,
+            `way["name"~"${safeRegexToken}",i](around:${clampedRadius},${lat.toFixed(5)},${lng.toFixed(5)});`
+          );
+        }
+
+        if (tagClauses.length === 0) return;
+
+        const maxOverpass = isPaidUser ? 70 : 12;
+        const overpassQuery = `[out:json][timeout:6];(${tagClauses.slice(0, 8).join('')});out center ${maxOverpass};`;
+        const resp = await fetch('https://overpass-api.de/api/interpreter', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+            'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
+          },
+          body: `data=${encodeURIComponent(overpassQuery)}`,
+        });
+        if (!resp.ok) return;
+        const json = (await resp.json()) as {
+          elements?: {
+            lat?: number;
+            lon?: number;
+            center?: { lat?: number; lon?: number };
+            tags?: Record<string, string>;
+          }[];
+        };
+        const elements = Array.isArray(json?.elements) ? json.elements : [];
+        for (const el of elements) {
+          const tags = el.tags ?? {};
+          const name = (tags.name || '').trim();
+          if (!name) continue;
+          const elLat = typeof el.lat === 'number' ? el.lat : el.center?.lat ?? null;
+          const elLng = typeof el.lon === 'number' ? el.lon : el.center?.lon ?? null;
+          const addrParts = [
+            tags['addr:housenumber'],
+            tags['addr:street'],
+            tags['addr:suburb'] || tags['addr:neighbourhood'],
+            tags['addr:city'],
+            tags['addr:postcode'],
+          ].filter(Boolean);
+          const rawWebsite =
+            tags.website ||
+            tags['contact:website'] ||
+            tags['contact:instagram'] ||
+            tags['contact:facebook'] ||
+            tags.facebook ||
+            tags.instagram ||
+            null;
+          addCandidate({
+            name,
+            category:
+              tags.healthcare ||
+              tags.shop ||
+              tags.amenity ||
+              tags.office ||
+              tags.craft ||
+              tags.leisure ||
+              tags.tourism ||
+              trimmedQuery,
+            address: addrParts.length > 0 ? addrParts.join(', ') : trimmedLoc || 'Local Area',
+            lat: typeof elLat === 'number' && Number.isFinite(elLat) ? elLat : null,
+            lng: typeof elLng === 'number' && Number.isFinite(elLng) ? elLng : null,
+            phone:
+              tags.phone ||
+              tags['contact:phone'] ||
+              tags['contact:mobile'] ||
+              tags.mobile ||
+              null,
+            website: rawWebsite,
+            email: tags.email || tags['contact:email'] || null,
+            ownerName: tags.operator || tags.owner || null,
+            sourceEngine: 'OpenStreetMap (Overpass)',
+            sourceUrl:
+              elLat !== null && elLng !== null
+                ? `https://www.openstreetmap.org/?mlat=${elLat}&mlon=${elLng}#map=17/${elLat}/${elLng}`
+                : null,
+            hasBingPlaces: false,
+          });
+        }
+      } catch {
+        // Overpass timeout or rate limit is non-fatal
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    // 3. OpenStreetMap / Nominatim local map POIs
+    const osmTask = async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {
+        const osmLimit = isPaidUser ? 30 : 8;
         const osmUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
           `${trimmedQuery} ${trimmedLoc}`
         )}&format=jsonv2&addressdetails=1&extratags=1&limit=${osmLimit}`;
         const r = await fetch(osmUrl, {
+          signal: controller.signal,
           headers: {
             'User-Agent': 'LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)',
             Accept: 'application/json',
@@ -5273,66 +6078,485 @@ export function createApiApp(): express.Express {
             lat: Number.isFinite(parsedLat) ? parsedLat : null,
             lng: Number.isFinite(parsedLng) ? parsedLng : null,
             phone: tags.phone || tags['contact:phone'] || null,
-            website: tags.website || tags['contact:website'] || null,
+            website:
+              tags.website ||
+              tags['contact:website'] ||
+              tags['contact:instagram'] ||
+              tags['contact:facebook'] ||
+              null,
             email: tags.email || tags['contact:email'] || null,
             ownerName: tags.operator || null,
-            sourceEngine: 'Bing / OpenStreetMap',
+            sourceEngine: 'OpenStreetMap',
             sourceUrl: `https://www.bing.com/maps?q=${encodeURIComponent(`${rawName} ${trimmedLoc}`)}`,
+            hasBingPlaces: false,
           });
         }
       } catch {
         // Ignore OSM transient failures
+      } finally {
+        clearTimeout(timer);
       }
     };
 
-    // 3. DuckDuckGo local web search directory sweep
-    const ddgTask = async () => {
-      const ddg = await searchDuckDuckGoHtml(
-        `${trimmedQuery} ${trimmedLoc}`.trim()
+    // 4. Multi-Query DuckDuckGo & Business Directory Scraper (Justdial, Sulekha, IndiaMART, YellowPages, Social Pages)
+    const ddgDirectorySweepTask = async () => {
+      const ddgQueries = isPaidUser
+        ? [
+            { q: `${trimmedQuery} ${trimmedLoc}`.trim(), tag: 'DuckDuckGo Web' },
+            {
+              q: `${trimmedQuery} ${trimmedLoc} (justdial OR sulekha OR indiamart OR yellowpages OR yelp)`.trim(),
+              tag: 'Business Directory',
+            },
+            {
+              q: `${trimmedQuery} ${trimmedLoc} (instagram.com OR facebook.com OR linktr.ee)`.trim(),
+              tag: 'Social Profile',
+            },
+            {
+              q: `${trimmedQuery} ${trimmedLoc} email contact phone`.trim(),
+              tag: 'Web Contact Sweep',
+            },
+          ]
+        : [
+            { q: `${trimmedQuery} ${trimmedLoc}`.trim(), tag: 'DuckDuckGo Web' },
+            {
+              q: `${trimmedQuery} ${trimmedLoc} (justdial OR sulekha OR yellowpages OR yelp)`.trim(),
+              tag: 'Business Directory',
+            },
+          ];
+
+      const sweeps = await Promise.all(
+        ddgQueries.map(async (entry) => ({
+          tag: entry.tag,
+          res: await searchDuckDuckGoHtml(entry.q),
+        }))
       );
-      for (const r of ddg.results.slice(0, isPaidUser ? 15 : 6)) {
-        const cleanTitle = r.title.split('|')[0]?.split(' - ')[0]?.trim();
-        if (
-          !cleanTitle ||
-          cleanTitle.length > 80 ||
-          /^(top\s+\d+|the\s+best\s+\d+|best\s+\d+|\d+\s+best)/i.test(cleanTitle)
-        ) {
-          continue;
-        }
-        const lowerUrl = r.url.toLowerCase();
-        if (
-          lowerUrl.includes('yelp.com/search') ||
-          lowerUrl.includes('expertise.com') ||
-          lowerUrl.includes('threebestrated.') ||
-          lowerUrl.includes('opencare.com')
-        ) {
-          continue;
-        }
-        const snippetEmail = extractSocialsAndEmail(`${r.snippet} ${r.url}`).emails[0] ?? null;
-        const phoneMatch = r.snippet.match(/(\+?\d[\d\s().-]{7,16}\d)/);
-        const ownerMatch = extractOwnerCandidateFromHtml(`${r.title} ${r.snippet}`);
-        addCandidate({
-          name: cleanTitle,
-          category: trimmedQuery,
-          address: trimmedLoc || 'Local Area',
-          phone: phoneMatch?.[1] ?? null,
-          website:
+
+      for (const sweep of sweeps) {
+        const cap = isPaidUser ? 18 : 6;
+        for (const r of sweep.res.results.slice(0, cap)) {
+          const cleanTitle = r.title
+            .split('|')[0]
+            ?.split(' - ')[0]
+            ?.split(' — ')[0]
+            ?.replace(/\s*\(@[^)]+\)\s*/g, '')
+            ?.trim();
+          if (
+            !cleanTitle ||
+            cleanTitle.length < 3 ||
+            cleanTitle.length > 80 ||
+            /^(top\s+\d+|the\s+best\s+\d+|best\s+\d+|\d+\s+best|list\s+of|find\s+best|wikipedia)/i.test(
+              cleanTitle
+            )
+          ) {
+            continue;
+          }
+          const lowerUrl = r.url.toLowerCase();
+          if (
+            lowerUrl.includes('yelp.com/search') ||
+            lowerUrl.includes('expertise.com') ||
+            lowerUrl.includes('threebestrated.') ||
+            lowerUrl.includes('opencare.com') ||
+            lowerUrl.includes('wikipedia.org') ||
+            lowerUrl.includes('reddit.com') ||
+            lowerUrl.includes('quora.com') ||
+            lowerUrl.includes('amazon.') ||
+            lowerUrl.includes('flipkart.')
+          ) {
+            continue;
+          }
+          const snippetEmail = extractSocialsAndEmail(`${r.snippet} ${r.url}`).emails[0] ?? null;
+          const phoneMatch = r.snippet.match(/(\+?\d[\d\s().-]{7,16}\d)/);
+          const ownerMatch = extractOwnerCandidateFromHtml(`${r.title} ${r.snippet}`);
+
+          let sourceLabel = sweep.tag;
+          if (lowerUrl.includes('justdial.')) sourceLabel = 'Justdial Directory';
+          else if (lowerUrl.includes('sulekha.')) sourceLabel = 'Sulekha Directory';
+          else if (lowerUrl.includes('indiamart.')) sourceLabel = 'IndiaMART Directory';
+          else if (lowerUrl.includes('yellowpages.')) sourceLabel = 'YellowPages Directory';
+          else if (lowerUrl.includes('yelp.')) sourceLabel = 'Yelp Directory';
+          else if (lowerUrl.includes('instagram.')) sourceLabel = 'Instagram Page';
+          else if (lowerUrl.includes('facebook.') || lowerUrl.includes('fb.com')) {
+            sourceLabel = 'Facebook Page';
+          }
+
+          const isDirectoryAggregator =
             lowerUrl.includes('yelp.') ||
-            lowerUrl.includes('facebook.') ||
-            lowerUrl.includes('instagram.') ||
             lowerUrl.includes('yellowpages.') ||
-            lowerUrl.includes('justdial.')
-              ? null
-              : r.url,
-          ownerName: ownerMatch.ownerName,
-          email: snippetEmail,
-          sourceEngine: 'DuckDuckGo Search',
-          sourceUrl: r.url,
-        });
+            lowerUrl.includes('justdial.') ||
+            lowerUrl.includes('sulekha.') ||
+            lowerUrl.includes('indiamart.');
+
+          addCandidate({
+            name: cleanTitle,
+            category: trimmedQuery,
+            address: trimmedLoc || 'Local Area',
+            phone: phoneMatch?.[1] ?? null,
+            website: isDirectoryAggregator ? null : r.url,
+            ownerName: ownerMatch.ownerName,
+            email: snippetEmail,
+            sourceEngine: sourceLabel,
+            sourceUrl: r.url,
+            hasBingPlaces: false,
+          });
+        }
       }
     };
 
-    await Promise.all([geminiDiscoveryTask(), osmTask(), ddgTask()]);
+    // 5. Bing Local / Bing Places HTML Check & Lead Scraper
+    const bingPlacesTask = async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {
+        const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(
+          `${trimmedQuery} ${trimmedLoc}`.trim()
+        )}&count=${isPaidUser ? 30 : 10}`;
+        const resp = await fetch(bingUrl, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+        });
+        if (!resp.ok) return;
+        const html = await resp.text();
+
+        // Capture Bing Local / Entity card titles (strong Bing Places signal)
+        const entityRegex =
+          /class=["'][^"']*(?:lc_content|b_entityTitle|b_lLeft|b_localListItem)[^"']*["'][^>]*>([\s\S]{0,600}?)<\/(?:div|li|h2|h3|a)>/gi;
+        for (const m of html.matchAll(entityRegex)) {
+          const cleanText = m[1]
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&amp;/g, '&')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const candidateTitle = cleanText.split('·')[0]?.split('(')[0]?.trim();
+          if (
+            candidateTitle &&
+            candidateTitle.length >= 3 &&
+            candidateTitle.length <= 70 &&
+            !/^(see more|directions|website|call|hours|reviews|bing maps)/i.test(candidateTitle)
+          ) {
+            bingMatchedNameSet.add(candidateTitle);
+          }
+        }
+
+        // Capture Bing search results (<li class="b_algo"> ... <h2><a href="...">Title</a></h2>)
+        const algoRegex = /<li[^>]+class=["'][^"']*b_algo[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
+        let count = 0;
+        const cap = isPaidUser ? 24 : 8;
+        for (const m of html.matchAll(algoRegex)) {
+          if (count >= cap) break;
+          const block = m[1] || '';
+          const linkMatch = block.match(/<h2[^>]*>[\s\S]*?<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
+          if (!linkMatch) continue;
+          const rawUrl = linkMatch[1];
+          const rawTitle = linkMatch[2]
+            .replace(/<[^>]+>/g, '')
+            .replace(/&amp;/g, '&')
+            .replace(/&#39;/g, "'")
+            .replace(/&quot;/g, '"')
+            .trim();
+          const cleanTitle = rawTitle.split('|')[0]?.split(' - ')[0]?.trim();
+          if (
+            !cleanTitle ||
+            cleanTitle.length < 3 ||
+            cleanTitle.length > 80 ||
+            /^(top\s+\d+|the\s+best\s+\d+|best\s+\d+|\d+\s+best|wikipedia)/i.test(cleanTitle)
+          ) {
+            continue;
+          }
+          const lowerUrl = rawUrl.toLowerCase();
+          if (
+            lowerUrl.includes('wikipedia.org') ||
+            lowerUrl.includes('reddit.com') ||
+            lowerUrl.includes('quora.com') ||
+            lowerUrl.includes('yelp.com/search')
+          ) {
+            continue;
+          }
+          const snippetText = block
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const snippetEmail = extractSocialsAndEmail(`${snippetText} ${rawUrl}`).emails[0] ?? null;
+          const phoneMatch = snippetText.match(/(\+?\d[\d\s().-]{7,16}\d)/);
+          const ownerMatch = extractOwnerCandidateFromHtml(snippetText);
+          count++;
+          addCandidate({
+            name: cleanTitle,
+            category: trimmedQuery,
+            address: trimmedLoc || 'Local Area',
+            phone: phoneMatch?.[1] ?? null,
+            website:
+              lowerUrl.includes('yelp.') ||
+              lowerUrl.includes('justdial.') ||
+              lowerUrl.includes('sulekha.') ||
+              lowerUrl.includes('yellowpages.')
+                ? null
+                : rawUrl,
+            ownerName: ownerMatch.ownerName,
+            email: snippetEmail,
+            sourceEngine: 'Bing Places / Web',
+            sourceUrl: rawUrl,
+            hasBingPlaces: true,
+          });
+        }
+      } catch {
+        // Bing scrape timeout/block is non-fatal
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    // 6. Free Zero-API-Key Social Profile Scraper (Instagram, Facebook Pages, LinkedIn Profiles & Companies)
+    const fetchBingOrganicResults = async (
+      searchQ: string,
+      maxCount: number
+    ): Promise<{ title: string; url: string; snippet: string }[]> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {
+        const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(searchQ)}&count=${Math.min(
+          30,
+          Math.max(5, maxCount)
+        )}`;
+        const resp = await fetch(bingUrl, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+        });
+        if (!resp.ok) return [];
+        const html = await resp.text();
+        const items: { title: string; url: string; snippet: string }[] = [];
+        const algoRegex = /<li[^>]+class=["'][^"']*b_algo[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
+        for (const m of html.matchAll(algoRegex)) {
+          if (items.length >= maxCount) break;
+          const block = m[1] || '';
+          const linkMatch = block.match(
+            /<h2[^>]*>[\s\S]*?<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/i
+          );
+          if (!linkMatch) continue;
+          const resolvedUrl = decodeBingClickUrl(linkMatch[1]);
+          const title = decodeHtmlText(linkMatch[2] || '');
+          const snippet = decodeHtmlText(block);
+          if (resolvedUrl && title) {
+            items.push({ title, url: resolvedUrl, snippet });
+          }
+        }
+        return items;
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const socialProfileScraperTask = async () => {
+      if (selectedSocialProfiles.length === 0) return;
+      const locPart = trimmedLoc ? ` "${trimmedLoc}"` : '';
+      const locPlain = trimmedLoc ? ` ${trimmedLoc}` : '';
+      const perPlatformCap = isPaidUser ? 28 : 10;
+
+      const formatHandleFallback = (handle: string) =>
+        handle
+          .replace(/^(@|in\/|company\/)/i, '')
+          .replace(/[._-]+/g, ' ')
+          .replace(/\b\w/g, (c) => c.toUpperCase())
+          .trim();
+
+      const ingestSocialHits = (
+        expectedPlatform: SocialProfilePlatformServer,
+        hits: { title: string; url: string; snippet: string }[]
+      ) => {
+        let added = 0;
+        const seenCanonical = new Set<string>();
+        for (const hit of hits) {
+          if (added >= perPlatformCap) break;
+          const parsed = parseSocialProfileUrl(hit.url);
+          if (!parsed || parsed.platform !== expectedPlatform) continue;
+          if (seenCanonical.has(parsed.canonicalUrl)) continue;
+          seenCanonical.add(parsed.canonicalUrl);
+
+          const rawTitle = decodeHtmlText(hit.title || '');
+          const snippet = decodeHtmlText(hit.snippet || '');
+          const combined = `${rawTitle} ${snippet}`;
+          const extracted = extractSocialsAndEmail(combined);
+          const bioEmail = extracted.emails[0] ?? null;
+          const phoneMatch = combined.match(/(\+?\d[\d\s().-]{7,16}\d)/);
+          const ownerMatch = extractOwnerCandidateFromHtml(combined);
+
+          let displayName = '';
+          let ownerName: string | null = ownerMatch.ownerName || null;
+          let ownerRole: string | null = null;
+
+          if (expectedPlatform === 'instagram') {
+            displayName = rawTitle
+              .replace(/\s*[•·|–-]\s*Instagram.*$/i, '')
+              .replace(/\s*\(@[^)]+\)\s*/g, ' ')
+              .replace(/\s+on Instagram.*$/i, '')
+              .trim();
+            if (!displayName || displayName.length < 2 || /^instagram$/i.test(displayName)) {
+              displayName = formatHandleFallback(parsed.handle);
+            }
+          } else if (expectedPlatform === 'facebook') {
+            displayName = rawTitle
+              .replace(/\s*[|–-]\s*Facebook.*$/i, '')
+              .replace(/\s*[|–-]\s*Home\s*$/i, '')
+              .split('|')[0]
+              .trim();
+            if (!displayName || displayName.length < 2 || /^facebook$/i.test(displayName)) {
+              displayName = formatHandleFallback(parsed.handle);
+            }
+          } else {
+            const stripped = rawTitle
+              .replace(/\s*[|–-]\s*LinkedIn.*$/i, '')
+              .replace(/\s*:\s*Overview.*$/i, '')
+              .trim();
+            if (parsed.isPerson) {
+              const parts = stripped
+                .split(/\s+[-–|]\s+/)
+                .map((p) => p.trim())
+                .filter(Boolean);
+              const person = parts[0] || formatHandleFallback(parsed.handle);
+              const role = parts[1] || 'Founder / Decision-Maker';
+              let company = parts[2] || '';
+              if (!company && /\bat\s+(.+)$/i.test(role)) {
+                company = role.match(/\bat\s+(.+)$/i)?.[1]?.trim() || '';
+              }
+              ownerName = person;
+              ownerRole = role.slice(0, 80);
+              displayName = company
+                ? `${company} (${person})`
+                : `${person} — ${role}`;
+            } else {
+              displayName = stripped.split('|')[0]?.trim() || formatHandleFallback(parsed.handle);
+            }
+          }
+
+          displayName = displayName.replace(/\s+/g, ' ').trim().slice(0, 90);
+          if (!displayName || displayName.length < 2) continue;
+
+          const sourceEngine =
+            expectedPlatform === 'instagram'
+              ? 'Instagram Profile'
+              : expectedPlatform === 'facebook'
+                ? 'Facebook Page'
+                : parsed.isPerson
+                  ? 'LinkedIn Profile'
+                  : 'LinkedIn Company';
+
+          added++;
+          addCandidate({
+            name: displayName,
+            category: trimmedQuery,
+            address: trimmedLoc || `${sourceEngine} (${parsed.handle})`,
+            phone: phoneMatch?.[1] ?? null,
+            website: parsed.canonicalUrl,
+            ownerName,
+            ownerRole,
+            ownerEmail: bioEmail,
+            email: bioEmail,
+            sourceEngine,
+            sourceUrl: parsed.canonicalUrl,
+            hasBingPlaces: false,
+            socialProfilePlatform: expectedPlatform,
+            socialProfileUrl: parsed.canonicalUrl,
+            socialHandle: parsed.handle,
+          });
+        }
+      };
+
+      const platformJobs = selectedSocialProfiles.map(async (platform) => {
+        if (platform === 'instagram') {
+          const queries = [
+            searchDuckDuckGoHtml(`site:instagram.com "${trimmedQuery}"${locPart}`),
+            fetchBingOrganicResults(
+              `site:instagram.com ${trimmedQuery}${locPlain}`,
+              isPaidUser ? 24 : 10
+            ),
+            ...(isPaidUser
+              ? [
+                  searchDuckDuckGoHtml(
+                    `site:instagram.com "${trimmedQuery}"${locPart} (email OR contact OR WhatsApp OR DM)`
+                  ),
+                ]
+              : []),
+          ];
+          const settled = await Promise.allSettled(queries);
+          const hits: { title: string; url: string; snippet: string }[] = [];
+          settled.forEach((s) => {
+            if (s.status !== 'fulfilled') return;
+            const val = s.value;
+            if (Array.isArray(val)) hits.push(...val);
+            else if (val && Array.isArray(val.results)) hits.push(...val.results);
+          });
+          ingestSocialHits('instagram', hits);
+        } else if (platform === 'facebook') {
+          const queries = [
+            searchDuckDuckGoHtml(`site:facebook.com "${trimmedQuery}"${locPart}`),
+            fetchBingOrganicResults(
+              `site:facebook.com ${trimmedQuery}${locPlain}`,
+              isPaidUser ? 24 : 10
+            ),
+            ...(isPaidUser
+              ? [
+                  searchDuckDuckGoHtml(
+                    `site:facebook.com "${trimmedQuery}"${locPart} (phone OR email OR WhatsApp OR contact)`
+                  ),
+                ]
+              : []),
+          ];
+          const settled = await Promise.allSettled(queries);
+          const hits: { title: string; url: string; snippet: string }[] = [];
+          settled.forEach((s) => {
+            if (s.status !== 'fulfilled') return;
+            const val = s.value;
+            if (Array.isArray(val)) hits.push(...val);
+            else if (val && Array.isArray(val.results)) hits.push(...val.results);
+          });
+          ingestSocialHits('facebook', hits);
+        } else if (platform === 'linkedin') {
+          const queries = [
+            searchDuckDuckGoHtml(`site:linkedin.com/in "${trimmedQuery}"${locPart}`),
+            searchDuckDuckGoHtml(`site:linkedin.com/company "${trimmedQuery}"${locPart}`),
+            fetchBingOrganicResults(
+              `site:linkedin.com ${trimmedQuery}${locPlain}`,
+              isPaidUser ? 24 : 10
+            ),
+          ];
+          const settled = await Promise.allSettled(queries);
+          const hits: { title: string; url: string; snippet: string }[] = [];
+          settled.forEach((s) => {
+            if (s.status !== 'fulfilled') return;
+            const val = s.value;
+            if (Array.isArray(val)) hits.push(...val);
+            else if (val && Array.isArray(val.results)) hits.push(...val.results);
+          });
+          ingestSocialHits('linkedin', hits);
+        }
+      });
+
+      await Promise.allSettled(platformJobs);
+    };
+
+    if (onlySocialMode) {
+      await Promise.all([socialProfileScraperTask(), geminiDiscoveryTask()]);
+    } else {
+      await Promise.all([
+        geminiDiscoveryTask(),
+        overpassTask(),
+        osmTask(),
+        ddgDirectorySweepTask(),
+        bingPlacesTask(),
+        socialProfileScraperTask(),
+      ]);
+    }
 
     const baseLat = typeof lat === 'number' ? lat : null;
     const baseLng = typeof lng === 'number' ? lng : null;
@@ -5376,6 +6600,15 @@ export function createApiApp(): express.Express {
             ? Number((baseLng + Math.sin(angle) * ring).toFixed(6))
             : null;
 
+      const parsedSocialFallback =
+        item.socialProfilePlatform && item.socialProfileUrl
+          ? {
+              platform: item.socialProfilePlatform,
+              canonicalUrl: item.socialProfileUrl,
+              handle: item.socialHandle ?? null,
+            }
+          : parseSocialProfileUrl(item.sourceUrl) || parseSocialProfileUrl(item.website);
+
       return {
         id,
         name: item.name,
@@ -5389,27 +6622,78 @@ export function createApiApp(): express.Express {
         rating: typeof item.rating === 'number' ? item.rating : null,
         userRatingCount: typeof item.reviewCount === 'number' ? item.reviewCount : 0,
         ownerName: item.ownerName || null,
+        ownerRole: item.ownerRole || null,
         ownerEmail: cleanEmail,
         emails: emailList,
-        sourceEngine: item.sourceEngine || 'Bing Maps & Web',
+        sourceEngine: item.sourceEngine || 'Web / Directory',
+        hasBingPlaces: Boolean(item.hasBingPlaces),
+        socialProfilePlatform: parsedSocialFallback?.platform ?? null,
+        socialProfileUrl:
+          parsedSocialFallback?.canonicalUrl &&
+          validatePublicHttpUrl(parsedSocialFallback.canonicalUrl)
+            ? validatePublicHttpUrl(parsedSocialFallback.canonicalUrl)!.toString()
+            : null,
+        socialHandle: item.socialHandle || parsedSocialFallback?.handle || null,
         bingMapsUri: `https://www.bing.com/maps?q=${encodeURIComponent(
           `${item.name} ${item.address || trimmedLoc}`
         )}`,
-        sourceUrl: item.sourceUrl || null,
+        sourceUrl:
+          item.sourceUrl && validatePublicHttpUrl(item.sourceUrl)
+            ? validatePublicHttpUrl(item.sourceUrl)!.toString()
+            : null,
       };
     });
 
+    const socialScopedLeads = onlySocialMode
+      ? mappedLeads.filter(
+          (lead) =>
+            lead.socialProfilePlatform !== null &&
+            selectedSocialProfiles.includes(lead.socialProfilePlatform)
+        )
+      : mappedLeads;
+
+    if (activeTargets.includes('has_email')) {
+      const needsScrape = socialScopedLeads
+        .filter(
+          (lead) =>
+            !lead.ownerEmail &&
+            lead.emails.length === 0 &&
+            Boolean(lead.websiteUri) &&
+            isOfficialWebsiteUrl(lead.websiteUri)
+        )
+        .slice(0, 25);
+      await runWithConcurrency(needsScrape, 6, async (lead) => {
+        if (!lead.websiteUri) return;
+        const scraped = await scrapeEmailsForWebsiteUrl(lead.websiteUri, {
+          timeoutMs: 2800,
+          maxSubpages: 2,
+        });
+        if (scraped.emails.length > 0) {
+          lead.emails = scraped.emails;
+          lead.ownerEmail = scraped.emails[0];
+        }
+        if (!lead.ownerName && scraped.ownerName) {
+          lead.ownerName = scraped.ownerName;
+        }
+      });
+    }
+
     const filteredLeads =
       activeTargets.length === 0
-        ? mappedLeads
-        : mappedLeads.filter((lead) => {
+        ? socialScopedLeads
+        : socialScopedLeads.filter((lead) => {
             const hasOfficialSite = isOfficialWebsiteUrl(lead.websiteUri);
+            const hasSocialOnlySite = isSocialOnlyWebsiteUrl(lead.websiteUri);
             const hasPhone = Boolean(lead.phone && lead.phone.trim());
             const hasEmail = Boolean(
               lead.ownerEmail || (lead.emails && lead.emails.length > 0)
             );
             const check = (t: PreScanTargetServer): boolean => {
+              if (t === 'has_email') return hasEmail;
               if (t === 'no_website') return !hasOfficialSite;
+              if (t === 'social_only_website') return hasSocialOnlySite;
+              if (t === 'no_gmb') return true; // Cross-checked against Google Places names on client
+              if (t === 'no_bing_places') return !lead.hasBingPlaces;
               if (t === 'no_phone') return !hasPhone;
               if (t === 'no_email') return !hasEmail;
               return true;
@@ -5423,6 +6707,7 @@ export function createApiApp(): express.Express {
       ok: true,
       searchGroundingLimited,
       leads: filteredLeads.slice(0, targetMaxLeads),
+      bingMatchedNames: Array.from(bingMatchedNameSet),
     });
   });
 
@@ -5809,7 +7094,7 @@ export function createApiApp(): express.Express {
   app.post('/api/reddit/scrape', handleSocialScrape);
   app.post('/api/social/scrape', handleSocialScrape);
 
-  // Send real outreach email using user-attached Resend API key or custom webhook
+  // Send real outreach email using Resend, Brevo, Mailjet, Mailtrap, SMTP2GO, or custom webhook
   app.post('/api/outreach/email', async (req: Request, res: Response) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
     if (!verifiedUser) {
@@ -5822,15 +7107,22 @@ export function createApiApp(): express.Express {
       subject,
       body,
       leadName,
+      senderName,
       config,
     } = req.body as {
-      provider?: 'resend' | 'custom_webhook';
+      provider?: 'resend' | 'brevo' | 'mailjet' | 'mailtrap' | 'smtp2go' | 'custom_webhook';
       to?: string;
       subject?: string;
       body?: string;
       leadName?: string;
+      senderName?: string;
       config?: {
         resendApiKey?: string;
+        brevoApiKey?: string;
+        mailjetApiKey?: string;
+        mailjetApiSecret?: string;
+        mailtrapApiToken?: string;
+        smtp2goApiKey?: string;
         fromEmail?: string;
         replyTo?: string;
         webhookUrl?: string;
@@ -5888,8 +7180,46 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    if (!to || !subject || !body) {
-      res.status(400).json({ ok: false, error: 'Recipient email, subject, and body are required.' });
+    const isSafeEmailAddress = (val: string): boolean => {
+      if (!val || /[\r\n]/.test(val) || val.length > 200) return false;
+      return /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,20}$/.test(val.trim());
+    };
+
+    const parseSenderIdentity = (
+      rawFrom: string,
+      fallbackName?: string
+    ): { email: string; name?: string; formatted: string } | null => {
+      const cleaned = rawFrom.replace(/[\r\n]/g, '').trim();
+      if (!cleaned) return null;
+      const angleMatch = cleaned.match(/^([^<>]{0,120})<([^<>]+)>$/);
+      if (angleMatch) {
+        const extractedEmail = angleMatch[2].trim();
+        if (!isSafeEmailAddress(extractedEmail)) return null;
+        const extractedName = angleMatch[1].replace(/^["']|["']$/g, '').trim() || fallbackName?.replace(/[\r\n<>]/g, '').trim();
+        return {
+          email: extractedEmail,
+          ...(extractedName ? { name: extractedName.slice(0, 100) } : {}),
+          formatted: extractedName ? `${extractedName.slice(0, 100)} <${extractedEmail}>` : extractedEmail,
+        };
+      }
+      if (!isSafeEmailAddress(cleaned)) return null;
+      const safeName = fallbackName?.replace(/[\r\n<>]/g, '').trim();
+      return {
+        email: cleaned,
+        ...(safeName ? { name: safeName.slice(0, 100) } : {}),
+        formatted: safeName ? `${safeName.slice(0, 100)} <${cleaned}>` : cleaned,
+      };
+    };
+
+    const cleanTo = typeof to === 'string' ? to.trim() : '';
+    const cleanSubject = typeof subject === 'string' ? subject.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
+    const cleanBody = typeof body === 'string' ? body.slice(0, 8000) : '';
+    const cleanLeadName = typeof leadName === 'string' ? leadName.replace(/[\r\n<>]/g, '').trim().slice(0, 120) : undefined;
+    const rawReplyTo = config?.replyTo?.trim() || '';
+    const cleanReplyTo = rawReplyTo && isSafeEmailAddress(rawReplyTo) ? rawReplyTo : '';
+
+    if (!cleanTo || !isSafeEmailAddress(cleanTo) || !cleanSubject || !cleanBody) {
+      res.status(400).json({ ok: false, error: 'Valid recipient email, subject, and body are required.' });
       return;
     }
 
@@ -5906,13 +7236,13 @@ export function createApiApp(): express.Express {
 
       try {
         const resendPayload: Record<string, unknown> = {
-          from,
-          to: [to.trim()],
-          subject: String(subject).slice(0, 200),
-          text: String(body).slice(0, 8000),
+          from: from.replace(/[\r\n]/g, ''),
+          to: [cleanTo],
+          subject: cleanSubject,
+          text: cleanBody,
         };
-        if (config?.replyTo?.trim()) {
-          resendPayload.reply_to = config.replyTo.trim();
+        if (cleanReplyTo) {
+          resendPayload.reply_to = cleanReplyTo;
         }
 
         const r = await fetch('https://api.resend.com/emails', {
@@ -5942,6 +7272,278 @@ export function createApiApp(): express.Express {
       }
     }
 
+    if (provider === 'brevo') {
+      const apiKey = config?.brevoApiKey?.trim();
+      const fromParsed = parseSenderIdentity(config?.fromEmail || '', senderName);
+      if (!apiKey || !fromParsed) {
+        res.status(400).json({
+          ok: false,
+          error: 'Brevo API key and a valid verified Sender Email are required in Integrations.',
+        });
+        return;
+      }
+
+      try {
+        const brevoPayload: Record<string, unknown> = {
+          sender: {
+            email: fromParsed.email,
+            ...(fromParsed.name ? { name: fromParsed.name } : {}),
+          },
+          to: [
+            {
+              email: cleanTo,
+              ...(cleanLeadName ? { name: cleanLeadName } : {}),
+            },
+          ],
+          subject: cleanSubject,
+          textContent: cleanBody,
+        };
+        if (cleanReplyTo) {
+          brevoPayload.replyTo = { email: cleanReplyTo };
+        }
+
+        const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'api-key': apiKey,
+          },
+          body: JSON.stringify(brevoPayload),
+        });
+        const data = (await r.json().catch(() => ({}))) as {
+          messageId?: string;
+          message?: string;
+          code?: string;
+        };
+        if (!r.ok) {
+          res.status(r.status).json({
+            ok: false,
+            error: data.message || `Brevo returned status ${r.status}`,
+          });
+          return;
+        }
+        res.json({ ok: true, provider: 'brevo', messageId: data.messageId ?? 'sent' });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to connect to Brevo API.',
+        });
+        return;
+      }
+    }
+
+    if (provider === 'mailjet') {
+      const apiKey = config?.mailjetApiKey?.trim();
+      const apiSecret = config?.mailjetApiSecret?.trim();
+      const fromParsed = parseSenderIdentity(config?.fromEmail || '', senderName);
+      if (!apiKey || !apiSecret || !fromParsed) {
+        res.status(400).json({
+          ok: false,
+          error: 'Mailjet API Key, Secret Key, and verified Sender Email are required in Integrations.',
+        });
+        return;
+      }
+
+      try {
+        const messageObj: Record<string, unknown> = {
+          From: {
+            Email: fromParsed.email,
+            ...(fromParsed.name ? { Name: fromParsed.name } : {}),
+          },
+          To: [
+            {
+              Email: cleanTo,
+              ...(cleanLeadName ? { Name: cleanLeadName } : {}),
+            },
+          ],
+          Subject: cleanSubject,
+          TextPart: cleanBody,
+        };
+        if (cleanReplyTo) {
+          messageObj.ReplyTo = { Email: cleanReplyTo };
+        }
+
+        const basicAuth = Buffer.from(`${apiKey}:${apiSecret}`).toString('base64');
+        const r = await fetch('https://api.mailjet.com/v3.1/send', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Basic ${basicAuth}`,
+          },
+          body: JSON.stringify({ Messages: [messageObj] }),
+        });
+        const data = (await r.json().catch(() => ({}))) as {
+          ErrorMessage?: string;
+          Messages?: {
+            Status?: string;
+            Errors?: { ErrorMessage?: string }[];
+            To?: { MessageID?: number | string; MessageUUID?: string }[];
+          }[];
+        };
+        const firstMsg = data.Messages?.[0];
+        if (!r.ok || (firstMsg && firstMsg.Status && firstMsg.Status !== 'success')) {
+          const msgErr =
+            firstMsg?.Errors?.[0]?.ErrorMessage ||
+            data.ErrorMessage ||
+            `Mailjet returned status ${r.status}`;
+          res.status(r.ok ? 400 : r.status).json({
+            ok: false,
+            error: msgErr,
+          });
+          return;
+        }
+        const msgId =
+          firstMsg?.To?.[0]?.MessageID !== undefined
+            ? String(firstMsg.To[0].MessageID)
+            : firstMsg?.To?.[0]?.MessageUUID || 'sent';
+        res.json({ ok: true, provider: 'mailjet', messageId: msgId });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to connect to Mailjet API.',
+        });
+        return;
+      }
+    }
+
+    if (provider === 'mailtrap') {
+      const apiToken = config?.mailtrapApiToken?.trim();
+      const fromParsed = parseSenderIdentity(config?.fromEmail || '', senderName);
+      if (!apiToken || !fromParsed) {
+        res.status(400).json({
+          ok: false,
+          error: 'Mailtrap Sending API Token and verified Sender Email are required in Integrations.',
+        });
+        return;
+      }
+
+      try {
+        const mailtrapPayload: Record<string, unknown> = {
+          from: {
+            email: fromParsed.email,
+            ...(fromParsed.name ? { name: fromParsed.name } : {}),
+          },
+          to: [
+            {
+              email: cleanTo,
+              ...(cleanLeadName ? { name: cleanLeadName } : {}),
+            },
+          ],
+          subject: cleanSubject,
+          text: cleanBody,
+        };
+        if (cleanReplyTo) {
+          mailtrapPayload.headers = { 'Reply-To': cleanReplyTo };
+        }
+
+        const r = await fetch('https://send.api.mailtrap.io/api/send', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiToken}`,
+          },
+          body: JSON.stringify(mailtrapPayload),
+        });
+        const data = (await r.json().catch(() => ({}))) as {
+          success?: boolean;
+          message_ids?: string[];
+          errors?: string[];
+          error?: string;
+        };
+        if (!r.ok || data.success === false) {
+          res.status(r.ok ? 400 : r.status).json({
+            ok: false,
+            error:
+              (Array.isArray(data.errors) && data.errors[0]) ||
+              data.error ||
+              `Mailtrap returned status ${r.status}`,
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: 'mailtrap',
+          messageId: data.message_ids?.[0] ?? 'sent',
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to connect to Mailtrap API.',
+        });
+        return;
+      }
+    }
+
+    if (provider === 'smtp2go') {
+      const apiKey = config?.smtp2goApiKey?.trim();
+      const fromParsed = parseSenderIdentity(config?.fromEmail || '', senderName);
+      if (!apiKey || !fromParsed) {
+        res.status(400).json({
+          ok: false,
+          error: 'SMTP2GO API Key and verified Sender Email are required in Integrations.',
+        });
+        return;
+      }
+
+      try {
+        const smtp2goPayload: Record<string, unknown> = {
+          sender: fromParsed.formatted,
+          to: [cleanTo],
+          subject: cleanSubject,
+          text_body: cleanBody,
+        };
+        if (cleanReplyTo) {
+          smtp2goPayload.custom_headers = [{ header: 'Reply-To', value: cleanReplyTo }];
+        }
+
+        const r = await fetch('https://api.smtp2go.com/v3/email/send', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'X-Smtp2go-Api-Key': apiKey,
+          },
+          body: JSON.stringify(smtp2goPayload),
+        });
+        const data = (await r.json().catch(() => ({}))) as {
+          request_id?: string;
+          data?: {
+            succeeded?: number;
+            failed?: number;
+            failures?: string[];
+            email_id?: string;
+            error?: string;
+          };
+        };
+        if (!r.ok || (data.data?.failed && data.data.failed > 0 && !data.data?.succeeded)) {
+          res.status(r.ok ? 400 : r.status).json({
+            ok: false,
+            error:
+              data.data?.error ||
+              data.data?.failures?.[0] ||
+              `SMTP2GO returned status ${r.status}`,
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: 'smtp2go',
+          messageId: data.data?.email_id ?? data.request_id ?? 'sent',
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to connect to SMTP2GO API.',
+        });
+        return;
+      }
+    }
+
     if (provider === 'custom_webhook') {
       const parsedWebhook = config?.webhookUrl ? validatePublicHttpUrl(config.webhookUrl) : null;
       if (!parsedWebhook) {
@@ -5960,11 +7562,12 @@ export function createApiApp(): express.Express {
           headers,
           body: JSON.stringify({
             channel: 'email',
-            to: to.trim(),
+            to: cleanTo,
             fromEmail: config?.fromEmail?.trim() || undefined,
-            subject: String(subject).slice(0, 200),
-            body: String(body).slice(0, 8000),
-            leadName,
+            replyTo: cleanReplyTo || undefined,
+            subject: cleanSubject,
+            body: cleanBody,
+            leadName: cleanLeadName,
           }),
         });
         if (!r.ok) {

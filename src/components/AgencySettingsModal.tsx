@@ -5,6 +5,7 @@ import {
   EmailProviderType,
   WhatsAppProviderType,
 } from '../types/lead';
+import { getEmailProviderShortLabel } from '../utils/leadAudit';
 
 interface AgencySettingsModalProps {
   isOpen: boolean;
@@ -54,7 +55,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
         (activeTab === 'whatsapp' && form.whatsappProvider !== 'wa_link'))
     ) {
       const msg =
-        'Paid plan required (₹99/week or ₹199/month) to connect custom Outreach API integrations (Resend Email, Meta WhatsApp & Webhooks).';
+        'Paid plan required (₹99/week or ₹199/month) to connect custom Outreach API integrations (Brevo, Mailjet, Mailtrap, SMTP2GO, Resend, Meta WhatsApp & Webhooks).';
       setSaveBlockedNotice(msg);
       onRequireUpgrade(msg);
       return;
@@ -70,15 +71,20 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
       portfolioUrl: form.portfolioUrl.trim(),
       emailProvider: form.emailProvider,
       whatsappProvider: form.whatsappProvider,
-      resendApiKey: form.resendApiKey.trim(),
-      resendFromEmail: form.resendFromEmail.trim(),
-      resendReplyTo: form.resendReplyTo.trim(),
-      emailWebhookUrl: form.emailWebhookUrl.trim(),
-      emailWebhookToken: form.emailWebhookToken.trim(),
-      whatsappPhoneNumberId: form.whatsappPhoneNumberId.trim(),
-      whatsappAccessToken: form.whatsappAccessToken.trim(),
-      whatsappWebhookUrl: form.whatsappWebhookUrl.trim(),
-      whatsappWebhookToken: form.whatsappWebhookToken.trim(),
+      resendApiKey: (form.resendApiKey || '').trim(),
+      resendFromEmail: (form.resendFromEmail || '').trim(),
+      resendReplyTo: (form.resendReplyTo || '').trim(),
+      brevoApiKey: (form.brevoApiKey || '').trim(),
+      mailjetApiKey: (form.mailjetApiKey || '').trim(),
+      mailjetApiSecret: (form.mailjetApiSecret || '').trim(),
+      mailtrapApiToken: (form.mailtrapApiToken || '').trim(),
+      smtp2goApiKey: (form.smtp2goApiKey || '').trim(),
+      emailWebhookUrl: (form.emailWebhookUrl || '').trim(),
+      emailWebhookToken: (form.emailWebhookToken || '').trim(),
+      whatsappPhoneNumberId: (form.whatsappPhoneNumberId || '').trim(),
+      whatsappAccessToken: (form.whatsappAccessToken || '').trim(),
+      whatsappWebhookUrl: (form.whatsappWebhookUrl || '').trim(),
+      whatsappWebhookToken: (form.whatsappWebhookToken || '').trim(),
     });
     onClose();
   };
@@ -98,7 +104,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
               Agency Profile & Outreach APIs
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Connect Resend Email, Meta WhatsApp, or custom webhooks for 1-click pitch launch.
+              Connect Brevo, Mailjet, Mailtrap, SMTP2GO, Resend, Meta WhatsApp, or webhooks for 1-click outreach.
             </p>
           </div>
           <button
@@ -136,7 +142,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
             }`}
           >
             <Mail className="w-3.5 h-3.5" />
-            Email API ({form.emailProvider === 'resend' ? 'Resend' : form.emailProvider === 'custom_webhook' ? 'Webhook' : 'Mail App'})
+            Email API ({getEmailProviderShortLabel(form.emailProvider)})
           </button>
 
           <button
@@ -225,12 +231,16 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Email Sending Provider
                 </label>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {(
                     [
-                      { id: 'resend', label: 'Resend API' },
-                      { id: 'custom_webhook', label: 'Any Webhook API' },
-                      { id: 'mailto', label: 'Default Mail App' },
+                      { id: 'brevo', label: 'Brevo' },
+                      { id: 'mailjet', label: 'Mailjet' },
+                      { id: 'mailtrap', label: 'Mailtrap' },
+                      { id: 'smtp2go', label: 'SMTP2GO' },
+                      { id: 'resend', label: 'Resend' },
+                      { id: 'custom_webhook', label: 'Webhook' },
+                      { id: 'mailto', label: 'Mail App' },
                     ] as { id: EmailProviderType; label: string }[]
                   ).map((opt) => (
                     <button
@@ -239,7 +249,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                       onClick={() =>
                         setForm((prev) => ({ ...prev, emailProvider: opt.id }))
                       }
-                      className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                      className={`px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
                         form.emailProvider === opt.id
                           ? 'bg-slate-900 text-white border-slate-900'
                           : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -250,6 +260,111 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                   ))}
                 </div>
               </div>
+
+              {form.emailProvider === 'brevo' && (
+                <div className="space-y-3 pt-1">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Brevo API Key (brevo.com)
+                    </label>
+                    <input
+                      type="password"
+                      value={form.brevoApiKey}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          brevoApiKey: e.target.value,
+                        }))
+                      }
+                      placeholder="xkeysib-xxxxxxxxxxxxxxxxxxxxxxxx"
+                      className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {form.emailProvider === 'mailjet' && (
+                <div className="space-y-3 pt-1">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Mailjet API Key (mailjet.com)
+                    </label>
+                    <input
+                      type="password"
+                      value={form.mailjetApiKey}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          mailjetApiKey: e.target.value,
+                        }))
+                      }
+                      placeholder="Mailjet Public API Key"
+                      className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Mailjet Secret Key
+                    </label>
+                    <input
+                      type="password"
+                      value={form.mailjetApiSecret}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          mailjetApiSecret: e.target.value,
+                        }))
+                      }
+                      placeholder="Mailjet Private Secret Key"
+                      className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {form.emailProvider === 'mailtrap' && (
+                <div className="space-y-3 pt-1">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Mailtrap Sending API Token (mailtrap.io)
+                    </label>
+                    <input
+                      type="password"
+                      value={form.mailtrapApiToken}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          mailtrapApiToken: e.target.value,
+                        }))
+                      }
+                      placeholder="Mailtrap Email Sending API Token"
+                      className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {form.emailProvider === 'smtp2go' && (
+                <div className="space-y-3 pt-1">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      SMTP2GO API Key (smtp2go.com)
+                    </label>
+                    <input
+                      type="password"
+                      value={form.smtp2goApiKey}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          smtp2goApiKey: e.target.value,
+                        }))
+                      }
+                      placeholder="api-xxxxxxxxxxxxxxxxxxxxxxxx"
+                      className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
 
               {form.emailProvider === 'resend' && (
                 <div className="space-y-3 pt-1">
@@ -270,9 +385,18 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                       className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
                   </div>
+                </div>
+              )}
+
+              {(form.emailProvider === 'brevo' ||
+                form.emailProvider === 'mailjet' ||
+                form.emailProvider === 'mailtrap' ||
+                form.emailProvider === 'smtp2go' ||
+                form.emailProvider === 'resend') && (
+                <div className="space-y-3">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Verified Sender ("From") Email
+                      Verified Sender (&quot;From&quot;) Email
                     </label>
                     <input
                       type="text"
@@ -283,9 +407,13 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                           resendFromEmail: e.target.value,
                         }))
                       }
-                      placeholder="Alex <hello@yourdomain.com>"
+                      placeholder="Vineet <hello@yourdomain.com>"
                       className="w-full h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Must be a verified sender or domain inside your{' '}
+                      {getEmailProviderShortLabel(form.emailProvider)} dashboard.
+                    </p>
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -365,7 +493,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
 
               {form.emailProvider === 'mailto' && (
                 <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">
-                  Uses your computer's default email app (`mailto:`) when clicking Send Email. Switch to <strong>Resend API</strong> or <strong>Any Webhook API</strong> above to launch emails directly from LeadFind in 1 click.
+                  Uses your computer&apos;s default email app (`mailto:`) when clicking Send Email. Switch to <strong>Brevo</strong>, <strong>Mailjet</strong>, <strong>Mailtrap</strong>, <strong>SMTP2GO</strong>, <strong>Resend</strong>, or <strong>Webhook</strong> above to send emails directly from LeadFind in 1 click.
                 </p>
               )}
             </>

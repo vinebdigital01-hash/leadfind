@@ -3,6 +3,7 @@ import {
   AuditFiltersState,
   BusinessLead,
   DigitalGap,
+  EmailProviderType,
   GmbStatus,
   LeadNotesState,
   PitchChannel,
@@ -11,7 +12,9 @@ import {
   SearchFiltersState,
   SearchPreset,
   SearchSourceLink,
+  SmartRecipeId,
   SocialEnrichmentState,
+  SocialProfilePlatform,
   TargetMatchMode,
   WebsiteType,
 } from '../types/lead';
@@ -28,6 +31,11 @@ const SOCIAL_SITE_RULES: { label: string; hosts: string[] }[] = [
   { label: 'YouTube', hosts: ['youtube.com', 'youtu.be'] },
   { label: 'LinkedIn', hosts: ['linkedin.com'] },
   { label: 'X / Twitter', hosts: ['x.com', 'twitter.com'] },
+  { label: 'TikTok', hosts: ['tiktok.com'] },
+  { label: 'Threads', hosts: ['threads.net', 'threads.com'] },
+  { label: 'Pinterest', hosts: ['pinterest.com', 'pin.it'] },
+  { label: 'Snapchat', hosts: ['snapchat.com'] },
+  { label: 'Telegram', hosts: ['t.me', 'telegram.me', 'telegram.org'] },
   { label: 'Justdial', hosts: ['justdial.com'] },
   { label: 'IndiaMART', hosts: ['indiamart.com'] },
   { label: 'Sulekha', hosts: ['sulekha.com'] },
@@ -134,9 +142,29 @@ export const PRE_SCAN_TARGET_OPTIONS: {
   hint: string;
 }[] = [
   {
+    id: 'has_email',
+    label: 'Has Email (Scraped)',
+    hint: 'Scrape business websites & directories and return ONLY leads with a discovered email address',
+  },
+  {
     id: 'no_website',
     label: 'No Website',
     hint: 'Only businesses missing an official website (includes social-only links)',
+  },
+  {
+    id: 'social_only_website',
+    label: 'Social Link Only',
+    hint: 'Only businesses whose Website field links to Instagram, Facebook, WhatsApp, Linktree, YouTube, etc. instead of an official site',
+  },
+  {
+    id: 'no_gmb',
+    label: 'No GMB Profile',
+    hint: 'Scrape OpenStreetMap, Justdial, Sulekha, IndiaMART, Bing & web directories to find businesses NOT listed on Google Business Profile',
+  },
+  {
+    id: 'no_bing_places',
+    label: 'No Bing Places',
+    hint: 'Only businesses missing from Bing Places / Bing Maps listings',
   },
   {
     id: 'no_phone',
@@ -163,9 +191,18 @@ export function matchesPreScanTargetCriteria(
       lead.socialEnrichment?.email ||
       (lead.socialEnrichment?.emails && lead.socialEnrichment.emails.length > 0)
   );
+  const isSocialOnlyWebsite =
+    lead.websiteType === 'social_only' ||
+    classifyWebsiteUri(lead.websiteUri).websiteType === 'social_only';
+  const hasGmb = lead.hasGmbProfile !== false;
+  const hasBing = Boolean(lead.hasBingPlaces);
 
   const check = (criterion: PreScanLeadTarget): boolean => {
+    if (criterion === 'has_email') return hasEmail;
     if (criterion === 'no_website') return !lead.hasWebsite;
+    if (criterion === 'social_only_website') return isSocialOnlyWebsite;
+    if (criterion === 'no_gmb') return !hasGmb;
+    if (criterion === 'no_bing_places') return !hasBing;
     if (criterion === 'no_phone') return !hasPhone;
     if (criterion === 'no_email') return !hasEmail;
     return true;
@@ -186,14 +223,19 @@ export const DEFAULT_SEARCH_FILTERS: SearchFiltersState = {
   includeMultiSearchEngines: true,
   targetCriteria: [],
   targetMatchMode: 'any',
+  socialProfileSources: [],
+  onlySocialProfiles: false,
 };
 
 export const DEFAULT_AUDIT_FILTERS: AuditFiltersState = {
-  recipe: 'all',
+  recipes: [],
+  recipeMatchMode: 'any',
   onlyHotProspects: false,
   textFilter: '',
   website: 'all',
   phone: 'all',
+  email: 'all',
+  listingPresence: 'all',
   hours: 'all',
   reviews: 'all',
   ratingRange: 'all',
@@ -209,6 +251,11 @@ export const DEFAULT_AGENCY_PROFILE: AgencyProfile = {
   resendApiKey: '',
   resendFromEmail: '',
   resendReplyTo: '',
+  brevoApiKey: '',
+  mailjetApiKey: '',
+  mailjetApiSecret: '',
+  mailtrapApiToken: '',
+  smtp2goApiKey: '',
   emailWebhookUrl: '',
   emailWebhookToken: '',
   whatsappProvider: 'wa_link',
@@ -217,6 +264,44 @@ export const DEFAULT_AGENCY_PROFILE: AgencyProfile = {
   whatsappWebhookUrl: '',
   whatsappWebhookToken: '',
 };
+
+export function getEmailProviderLabel(provider: EmailProviderType): string {
+  switch (provider) {
+    case 'resend':
+      return 'Resend API';
+    case 'brevo':
+      return 'Brevo API';
+    case 'mailjet':
+      return 'Mailjet API';
+    case 'mailtrap':
+      return 'Mailtrap API';
+    case 'smtp2go':
+      return 'SMTP2GO API';
+    case 'custom_webhook':
+      return 'Email Webhook';
+    default:
+      return 'Mail App';
+  }
+}
+
+export function getEmailProviderShortLabel(provider: EmailProviderType): string {
+  switch (provider) {
+    case 'resend':
+      return 'Resend';
+    case 'brevo':
+      return 'Brevo';
+    case 'mailjet':
+      return 'Mailjet';
+    case 'mailtrap':
+      return 'Mailtrap';
+    case 'smtp2go':
+      return 'SMTP2GO';
+    case 'custom_webhook':
+      return 'Webhook';
+    default:
+      return 'Mail App';
+  }
+}
 
 export function auditPlaceToLead(place: any): BusinessLead | null {
   if (!place || !place.id) {
@@ -450,27 +535,57 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
     gmbStatus,
     gmbStatusLabel,
     gmbMissingChecks,
+    hasGmbProfile: true,
+    hasBingPlaces: false,
     discoverySource: 'Google Maps',
     bingMapsUri: `https://www.bing.com/maps?q=${encodeURIComponent(
       `${place.displayName || ''} ${place.shortFormattedAddress || place.formattedAddress || ''}`.trim()
     )}`,
-    socialEnrichment: {
-      status: 'idle',
-      ownerName: null,
-      ownerRole: null,
-      ownerEmail: null,
-      discoveredWebsite: null,
-      email: null,
-      emails: [],
-      socials: {
-        instagram: siteClass.socialWebsitePlatform === 'Instagram' ? websiteUri : null,
-        facebook: siteClass.socialWebsitePlatform === 'Facebook' ? websiteUri : null,
-        linkedin: siteClass.socialWebsitePlatform === 'LinkedIn' ? websiteUri : null,
-        youtube: siteClass.socialWebsitePlatform === 'YouTube' ? websiteUri : null,
-        x: siteClass.socialWebsitePlatform === 'X / Twitter' ? websiteUri : null,
-      },
-      searchSources: [],
-    },
+    socialEnrichment: (() => {
+      const scrapedEmails = Array.isArray(place.scrapedEmails)
+        ? place.scrapedEmails.filter(
+            (e: unknown): e is string => typeof e === 'string' && e.includes('@')
+          )
+        : [];
+      const scrapedSocials = place.scrapedSocials || {};
+      const hasScrapedEmail = scrapedEmails.length > 0;
+      return {
+        status: hasScrapedEmail ? ('done' as const) : ('idle' as const),
+        websiteReachable: hasScrapedEmail
+          ? Boolean(place.scrapedWebsiteReachable ?? true)
+          : undefined,
+        ownerName:
+          typeof place.scrapedOwnerName === 'string'
+            ? place.scrapedOwnerName
+            : null,
+        ownerRole:
+          typeof place.scrapedOwnerRole === 'string'
+            ? place.scrapedOwnerRole
+            : null,
+        ownerEmail: scrapedEmails[0] || null,
+        discoveredWebsite: null,
+        email: scrapedEmails[0] || null,
+        emails: scrapedEmails,
+        socials: {
+          instagram:
+            scrapedSocials.instagram ||
+            (siteClass.socialWebsitePlatform === 'Instagram' ? websiteUri : null),
+          facebook:
+            scrapedSocials.facebook ||
+            (siteClass.socialWebsitePlatform === 'Facebook' ? websiteUri : null),
+          linkedin:
+            scrapedSocials.linkedin ||
+            (siteClass.socialWebsitePlatform === 'LinkedIn' ? websiteUri : null),
+          youtube:
+            scrapedSocials.youtube ||
+            (siteClass.socialWebsitePlatform === 'YouTube' ? websiteUri : null),
+          x:
+            scrapedSocials.x ||
+            (siteClass.socialWebsitePlatform === 'X / Twitter' ? websiteUri : null),
+        },
+        searchSources: [],
+      };
+    })(),
     discoveredAt: new Date().toISOString(),
   };
 }
@@ -597,10 +712,13 @@ export async function searchMultiEngineBusinesses(params: {
   locationLabel?: string;
   lat?: number | null;
   lng?: number | null;
+  radiusMeters?: number;
   maxResultCount?: number;
   targetCriteria?: PreScanLeadTarget[];
   targetMatchMode?: TargetMatchMode;
-}): Promise<BusinessLead[]> {
+  socialProfileSources?: SocialProfilePlatform[];
+  onlySocialProfiles?: boolean;
+}): Promise<{ leads: BusinessLead[]; bingMatchedNames: string[] }> {
   try {
     const idToken = await auth.currentUser?.getIdToken();
     const res = await fetch('/api/search/multi-engine', {
@@ -611,9 +729,10 @@ export async function searchMultiEngineBusinesses(params: {
       },
       body: JSON.stringify(params),
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { leads: [], bingMatchedNames: [] };
     const data = (await res.json()) as {
       ok?: boolean;
+      bingMatchedNames?: string[];
       leads?: {
         id: string;
         name: string;
@@ -627,21 +746,30 @@ export async function searchMultiEngineBusinesses(params: {
         rating: number | null;
         userRatingCount: number;
         ownerName: string | null;
+        ownerRole?: string | null;
         ownerEmail: string | null;
         emails: string[];
         sourceEngine: string;
+        hasBingPlaces?: boolean;
+        socialProfilePlatform?: SocialProfilePlatform | null;
+        socialProfileUrl?: string | null;
+        socialHandle?: string | null;
         bingMapsUri: string | null;
         sourceUrl: string | null;
       }[];
     };
-    if (!data.ok || !Array.isArray(data.leads)) return [];
+    if (!data.ok || !Array.isArray(data.leads)) {
+      return { leads: [], bingMatchedNames: [] };
+    }
 
-    return data.leads.map((item) => {
+    const mapped: BusinessLead[] = data.leads.map((item): BusinessLead => {
       const siteClass = classifyWebsiteUri(item.websiteUri);
       const hasWebsite = siteClass.hasOfficialWebsite;
       const hasPhone = Boolean(item.phone);
       const gaps: DigitalGap[] = [];
-      const gmbMissingChecks: string[] = [];
+      const gmbMissingChecks: string[] = [
+        'Not found in Google Maps scan (prime GMB creation & verification pitch)',
+      ];
 
       if (!item.websiteUri) {
         gaps.push({
@@ -649,7 +777,7 @@ export async function searchMultiEngineBusinesses(params: {
           label: 'No Website',
           severity: 'high',
           pitchAngle:
-            'No official website found across Bing, Google Web, or local directories.',
+            'No official website found across OpenStreetMap, Bing, Google Web, or local directories.',
         });
       } else if (siteClass.websiteType === 'social_only') {
         gaps.push({
@@ -676,28 +804,18 @@ export async function searchMultiEngineBusinesses(params: {
         });
       }
 
-      let gmbStatus: GmbStatus = 'optimized_gbp';
-      let gmbStatusLabel = 'Web / Directory Listed';
+      const gmbStatus: GmbStatus = 'unclaimed_risk';
+      const gmbStatusLabel = 'No GMB Profile';
 
       if (!hasWebsite && !hasPhone) {
-        gmbStatus = 'unclaimed_risk';
-        gmbStatusLabel = 'Unclaimed / Weak GMB';
-        gmbMissingChecks.push(
-          'Missing both official website and public phone number',
-          'Not surfaced in top Google Maps results (verify GBP)'
-        );
-      } else if (!hasWebsite || !hasPhone) {
-        gmbStatus = 'incomplete_gbp';
-        gmbStatusLabel = 'Needs GMB Check (Bing/Web)';
-        gmbMissingChecks.push(
-          !hasWebsite
-            ? 'Website missing across web search directories'
-            : 'Phone number missing across web directories',
-          'Not surfaced in top Google Maps results (verify GBP)'
-        );
+        gmbMissingChecks.push('Missing both official website and public phone number');
+      } else if (!hasWebsite) {
+        gmbMissingChecks.push('Official website missing across web directories');
+      } else if (!hasPhone) {
+        gmbMissingChecks.push('Phone number missing across web directories');
       }
 
-      const opportunityTier = !hasWebsite
+      const opportunityTier: BusinessLead['opportunityTier'] = !hasWebsite
         ? 'prime_web'
         : gaps.length > 0
           ? 'profile_gap'
@@ -741,78 +859,127 @@ export async function searchMultiEngineBusinesses(params: {
         gmbStatus,
         gmbStatusLabel,
         gmbMissingChecks,
+        hasGmbProfile: false,
+        hasBingPlaces: Boolean(item.hasBingPlaces),
         discoverySource: item.sourceEngine,
+        socialProfilePlatform: item.socialProfilePlatform ?? null,
+        socialProfileUrl: item.socialProfileUrl ?? null,
+        socialHandle: item.socialHandle ?? null,
         bingMapsUri: item.bingMapsUri,
-        socialEnrichment:
-          item.ownerName || item.ownerEmail || item.emails.length > 0
-            ? {
-                status: 'done',
-                websiteReachable: hasWebsite,
-                ownerName: item.ownerName,
-                ownerRole: item.ownerName ? 'Owner / Founder' : null,
-                ownerEmail: item.ownerEmail,
-                discoveredWebsite: item.websiteUri,
-                email: item.ownerEmail || item.emails[0] || null,
-                emails: item.emails,
-                socials: {
-                  instagram: null,
-                  facebook: null,
-                  linkedin: null,
-                  youtube: null,
-                  x: null,
-                },
-                searchSources: item.sourceUrl
-                  ? [
-                      {
-                        title: `${item.name} (${item.sourceEngine})`,
-                        url: item.sourceUrl,
-                        engine: item.sourceEngine,
-                      },
-                    ]
-                  : [],
-              }
-            : {
-                status: 'idle',
-                ownerName: null,
-                ownerRole: null,
-                ownerEmail: null,
-                discoveredWebsite: null,
-                email: null,
-                emails: [],
-                socials: {
-                  instagram: null,
-                  facebook: null,
-                  linkedin: null,
-                  youtube: null,
-                  x: null,
-                },
-                searchSources: item.sourceUrl
-                  ? [
-                      {
-                        title: `${item.name} (${item.sourceEngine})`,
-                        url: item.sourceUrl,
-                        engine: item.sourceEngine,
-                      },
-                    ]
-                  : [],
-              },
+        socialEnrichment: (() => {
+          const igUrl =
+            item.socialProfilePlatform === 'instagram'
+              ? item.socialProfileUrl ?? item.websiteUri
+              : siteClass.socialWebsitePlatform === 'Instagram'
+                ? item.websiteUri
+                : null;
+          const fbUrl =
+            item.socialProfilePlatform === 'facebook'
+              ? item.socialProfileUrl ?? item.websiteUri
+              : siteClass.socialWebsitePlatform === 'Facebook'
+                ? item.websiteUri
+                : null;
+          const liUrl =
+            item.socialProfilePlatform === 'linkedin'
+              ? item.socialProfileUrl ?? item.websiteUri
+              : siteClass.socialWebsitePlatform === 'LinkedIn'
+                ? item.websiteUri
+                : null;
+          const hasProfileOrContact = Boolean(
+            item.ownerName ||
+              item.ownerEmail ||
+              item.emails.length > 0 ||
+              item.socialProfilePlatform
+          );
+          return {
+            status: hasProfileOrContact ? ('done' as const) : ('idle' as const),
+            websiteReachable: hasWebsite,
+            ownerName: item.ownerName,
+            ownerRole:
+              item.ownerRole || (item.ownerName ? 'Owner / Founder' : null),
+            ownerEmail: item.ownerEmail,
+            discoveredWebsite: hasWebsite ? item.websiteUri : null,
+            email: item.ownerEmail || item.emails[0] || null,
+            emails: item.emails,
+            socials: {
+              instagram: igUrl,
+              facebook: fbUrl,
+              linkedin: liUrl,
+              youtube:
+                siteClass.socialWebsitePlatform === 'YouTube'
+                  ? item.websiteUri
+                  : null,
+              x:
+                siteClass.socialWebsitePlatform === 'X / Twitter'
+                  ? item.websiteUri
+                  : null,
+            },
+            searchSources: item.sourceUrl
+              ? [
+                  {
+                    title: `${item.name} (${item.sourceEngine})`,
+                    url: item.sourceUrl,
+                    engine: item.sourceEngine,
+                  },
+                ]
+              : [],
+          };
+        })(),
         discoveredAt: new Date().toISOString(),
       };
     });
+
+    return {
+      leads: mapped,
+      bingMatchedNames: Array.isArray(data.bingMatchedNames)
+        ? data.bingMatchedNames
+        : [],
+    };
   } catch {
-    return [];
+    return { leads: [], bingMatchedNames: [] };
   }
 }
 
 export function mergeMultiEngineLeads(
   googleLeads: BusinessLead[],
-  multiLeads: BusinessLead[]
+  multiLeads: BusinessLead[],
+  options?: { knownGmbNames?: string[]; bingMatchedNames?: string[] }
 ): BusinessLead[] {
   const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
   const normPhone = (s: string | null) =>
     (s || '').replace(/[^\d]/g, '').slice(-10);
 
-  const merged = googleLeads.map((gl) => ({ ...gl }));
+  const knownGmbSet = new Set(
+    (options?.knownGmbNames ?? []).map(normName).filter((n) => n.length >= 3)
+  );
+  const bingNameSet = new Set(
+    (options?.bingMatchedNames ?? []).map(normName).filter((n) => n.length >= 3)
+  );
+
+  const matchesSet = (nameNorm: string, set: Set<string>): boolean => {
+    if (!nameNorm || set.size === 0) return false;
+    if (set.has(nameNorm)) return true;
+    for (const candidate of set) {
+      if (
+        candidate.length >= 5 &&
+        nameNorm.length >= 5 &&
+        (candidate.includes(nameNorm) || nameNorm.includes(candidate))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const merged = googleLeads.map((gl) => {
+    const gNorm = normName(gl.name);
+    if (gNorm.length >= 3) knownGmbSet.add(gNorm);
+    return {
+      ...gl,
+      hasGmbProfile: true,
+      hasBingPlaces: Boolean(gl.hasBingPlaces || matchesSet(gNorm, bingNameSet)),
+    };
+  });
 
   for (const ml of multiLeads) {
     const mlName = normName(ml.name);
@@ -822,6 +989,8 @@ export function mergeMultiEngineLeads(
       const gPhone = normPhone(g.nationalPhone || g.internationalPhone);
       return Boolean(mlPhone && mlPhone.length >= 7 && gPhone === mlPhone);
     });
+
+    const isBingListed = Boolean(ml.hasBingPlaces || matchesSet(mlName, bingNameSet));
 
     if (matchIdx >= 0) {
       const target = merged[matchIdx];
@@ -835,7 +1004,18 @@ export function mergeMultiEngineLeads(
       );
       merged[matchIdx] = {
         ...target,
-        discoverySource: 'Google Maps + Bing/Web',
+        hasGmbProfile: true,
+        hasBingPlaces: Boolean(target.hasBingPlaces || isBingListed),
+        socialProfilePlatform:
+          target.socialProfilePlatform ?? ml.socialProfilePlatform ?? null,
+        socialProfileUrl:
+          target.socialProfileUrl ?? ml.socialProfileUrl ?? null,
+        socialHandle: target.socialHandle ?? ml.socialHandle ?? null,
+        discoverySource: ml.socialProfilePlatform
+          ? `Google Maps + ${ml.discoverySource || 'Social'}`
+          : isBingListed
+            ? 'Google Maps + Bing Places'
+            : 'Google Maps + Web/OSM',
         bingMapsUri: target.bingMapsUri || ml.bingMapsUri,
         socialEnrichment: {
           status:
@@ -858,12 +1038,27 @@ export function mergeMultiEngineLeads(
             combinedEmails[0] ||
             null,
           emails: combinedEmails,
-          socials: existingEnrich?.socials ?? {
-            instagram: null,
-            facebook: null,
-            linkedin: null,
-            youtube: null,
-            x: null,
+          socials: {
+            instagram:
+              existingEnrich?.socials?.instagram ||
+              incomingEnrich?.socials?.instagram ||
+              null,
+            facebook:
+              existingEnrich?.socials?.facebook ||
+              incomingEnrich?.socials?.facebook ||
+              null,
+            linkedin:
+              existingEnrich?.socials?.linkedin ||
+              incomingEnrich?.socials?.linkedin ||
+              null,
+            youtube:
+              existingEnrich?.socials?.youtube ||
+              incomingEnrich?.socials?.youtube ||
+              null,
+            x:
+              existingEnrich?.socials?.x ||
+              incomingEnrich?.socials?.x ||
+              null,
           },
           searchSources: [
             ...(existingEnrich?.searchSources ?? []),
@@ -872,7 +1067,13 @@ export function mergeMultiEngineLeads(
         },
       };
     } else {
-      merged.push(ml);
+      const matchedKnownGmb = matchesSet(mlName, knownGmbSet);
+      merged.push({
+        ...ml,
+        hasGmbProfile: matchedKnownGmb,
+        hasBingPlaces: isBingListed,
+        gmbStatusLabel: matchedKnownGmb ? 'GMB Matched (Web)' : ml.gmbStatusLabel,
+      });
     }
   }
 
@@ -951,31 +1152,70 @@ export function applyAuditFilters(
 
   return leads.filter((lead) => {
     const hasPhone = Boolean(lead.nationalPhone || lead.internationalPhone);
-    const status = notesMap[lead.id]?.status ?? 'new';
+    const tracker = notesMap[lead.id];
+    const hasEmail = Boolean(
+      lead.socialEnrichment?.ownerEmail ||
+        lead.socialEnrichment?.email ||
+        (lead.socialEnrichment?.emails && lead.socialEnrichment.emails.length > 0) ||
+        tracker?.customEmail ||
+        tracker?.ownerEmail
+    );
+    const status = tracker?.status ?? 'new';
 
-    // Smart recipe filter
-    if (filters.recipe === 'no_website' && lead.hasWebsite) return false;
-    if (
-      filters.recipe === 'gmb_weak' &&
-      lead.gmbStatus === 'optimized_gbp'
-    ) {
-      return false;
-    }
-    if (filters.recipe === 'hot_web_leads' && (lead.hasWebsite || !hasPhone)) {
-      return false;
-    }
-    if (
-      filters.recipe === 'established_no_site' &&
-      (lead.hasWebsite || lead.userRatingCount < 15)
-    ) {
-      return false;
-    }
-    if (filters.recipe === 'has_gaps' && lead.gaps.length === 0) return false;
-    if (
-      filters.recipe === 'reputation_fix' &&
-      !((lead.rating !== null && lead.rating < 4.0) || lead.userRatingCount < 15)
-    ) {
-      return false;
+    const isSocialOnlyWebsite =
+      lead.websiteType === 'social_only' ||
+      classifyWebsiteUri(lead.websiteUri).websiteType === 'social_only';
+    const hasGmb = lead.hasGmbProfile !== false;
+    const hasBing = Boolean(lead.hasBingPlaces);
+
+    // Multi-select smart recipe filters
+    if (filters.recipes.length > 0) {
+      const matchesRecipe = (recipeId: Exclude<SmartRecipeId, 'all'>): boolean => {
+        if (recipeId === 'has_email') return hasEmail;
+        if (recipeId === 'no_website') return !lead.hasWebsite;
+        if (recipeId === 'social_only_website') return isSocialOnlyWebsite;
+        if (recipeId === 'instagram_profile') {
+          return (
+            lead.socialProfilePlatform === 'instagram' ||
+            Boolean(lead.socialEnrichment?.socials?.instagram) ||
+            lead.socialWebsitePlatform === 'Instagram'
+          );
+        }
+        if (recipeId === 'facebook_profile') {
+          return (
+            lead.socialProfilePlatform === 'facebook' ||
+            Boolean(lead.socialEnrichment?.socials?.facebook) ||
+            lead.socialWebsitePlatform === 'Facebook'
+          );
+        }
+        if (recipeId === 'linkedin_profile') {
+          return (
+            lead.socialProfilePlatform === 'linkedin' ||
+            Boolean(lead.socialEnrichment?.socials?.linkedin) ||
+            lead.socialWebsitePlatform === 'LinkedIn'
+          );
+        }
+        if (recipeId === 'no_gmb') return !hasGmb;
+        if (recipeId === 'no_bing_places') return !hasBing;
+        if (recipeId === 'gmb_weak') return lead.gmbStatus !== 'optimized_gbp';
+        if (recipeId === 'hot_web_leads') return !lead.hasWebsite && hasPhone;
+        if (recipeId === 'established_no_site') {
+          return !lead.hasWebsite && lead.userRatingCount >= 15;
+        }
+        if (recipeId === 'has_gaps') return lead.gaps.length > 0;
+        if (recipeId === 'reputation_fix') {
+          return (
+            (lead.rating !== null && lead.rating < 4.0) ||
+            lead.userRatingCount < 15
+          );
+        }
+        return true;
+      };
+      const passedRecipes =
+        filters.recipeMatchMode === 'all'
+          ? filters.recipes.every(matchesRecipe)
+          : filters.recipes.some(matchesRecipe);
+      if (!passedRecipes) return false;
     }
 
     if (filters.onlyHotProspects && calculateLeadScore(lead).score <= 80) {
@@ -984,10 +1224,20 @@ export function applyAuditFilters(
 
     // Precision filters
     if (filters.website === 'no_website' && lead.hasWebsite) return false;
+    if (filters.website === 'social_only' && !isSocialOnlyWebsite) return false;
     if (filters.website === 'has_website' && !lead.hasWebsite) return false;
 
     if (filters.phone === 'has_phone' && !hasPhone) return false;
     if (filters.phone === 'no_phone' && hasPhone) return false;
+
+    if (filters.email === 'has_email' && !hasEmail) return false;
+    if (filters.email === 'no_email' && hasEmail) return false;
+
+    if (filters.listingPresence === 'no_gmb' && hasGmb) return false;
+    if (filters.listingPresence === 'no_bing_places' && hasBing) return false;
+    if (filters.listingPresence === 'missing_both' && (hasGmb || hasBing)) {
+      return false;
+    }
 
     if (filters.hours === 'missing_hours' && lead.hasOpeningHours) return false;
     if (filters.hours === 'has_hours' && !lead.hasOpeningHours) return false;
@@ -1021,7 +1271,10 @@ export function applyAuditFilters(
         lead.formattedAddress,
         lead.nationalPhone ?? '',
         lead.websiteUri ?? '',
+        lead.socialHandle ?? '',
         lead.socialEnrichment?.email ?? '',
+        ...(lead.socialEnrichment?.emails ?? []),
+        tracker?.customEmail ?? '',
       ]
         .join(' ')
         .toLowerCase();
@@ -1034,11 +1287,13 @@ export function applyAuditFilters(
 
 export function countActiveAuditFilters(filters: AuditFiltersState): number {
   let count = 0;
-  if (filters.recipe !== 'all') count++;
+  if (filters.recipes.length > 0) count += filters.recipes.length;
   if (filters.onlyHotProspects) count++;
   if (filters.textFilter.trim()) count++;
   if (filters.website !== 'all') count++;
   if (filters.phone !== 'all') count++;
+  if (filters.email !== 'all') count++;
+  if (filters.listingPresence !== 'all') count++;
   if (filters.hours !== 'all') count++;
   if (filters.reviews !== 'all') count++;
   if (filters.ratingRange !== 'all') count++;

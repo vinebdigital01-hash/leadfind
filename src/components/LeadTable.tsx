@@ -220,6 +220,25 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                     <div className="text-xs text-slate-500 mt-0.5">
                       {lead.category} · {lead.shortAddress}
                     </div>
+                    {lead.socialProfileUrl && (
+                      <a
+                        href={lead.socialProfileUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:underline max-w-full truncate"
+                      >
+                        <span className="truncate">
+                          {lead.socialProfilePlatform === 'instagram'
+                            ? 'Instagram'
+                            : lead.socialProfilePlatform === 'facebook'
+                              ? 'Facebook'
+                              : 'LinkedIn'}
+                          {lead.socialHandle ? ` · ${lead.socialHandle}` : ' Profile'}
+                        </span>
+                        <ExternalLink className="w-3 h-3 shrink-0 opacity-70" />
+                      </a>
+                    )}
                   </div>
                 </div>
 
@@ -552,6 +571,21 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                           {lead.discoverySource}
                         </span>
                       )}
+                      {lead.socialProfileUrl && (
+                        <a
+                          href={lead.socialProfileUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          title={`Open ${lead.socialProfileUrl}`}
+                          className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.2 bg-blue-50 text-blue-700 border border-blue-200/80 rounded hover:bg-blue-100 whitespace-nowrap max-w-[160px] truncate"
+                        >
+                          <span className="truncate">
+                            {lead.socialHandle || lead.socialProfilePlatform}
+                          </span>
+                          <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                        </a>
+                      )}
                     </div>
                   </td>
 
@@ -635,16 +669,31 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                         </a>
                       )}
 
-                      <div
-                        className={`text-[11px] font-medium whitespace-nowrap ${
-                          lead.gmbStatus === 'unclaimed_risk'
-                            ? 'text-red-700'
-                            : lead.gmbStatus === 'incomplete_gbp'
-                              ? 'text-amber-700'
-                              : 'text-emerald-700'
-                        }`}
-                      >
-                        GMB: {lead.gmbStatusLabel}
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-medium whitespace-nowrap">
+                        <span
+                          className={
+                            lead.hasGmbProfile === false ||
+                            lead.gmbStatus === 'unclaimed_risk'
+                              ? 'text-red-700'
+                              : lead.gmbStatus === 'incomplete_gbp'
+                                ? 'text-amber-700'
+                                : 'text-emerald-700'
+                          }
+                        >
+                          {lead.hasGmbProfile === false
+                            ? 'No GMB'
+                            : `GMB: ${lead.gmbStatusLabel}`}
+                        </span>
+                        <span className="text-slate-300">·</span>
+                        <span
+                          className={
+                            lead.hasBingPlaces
+                              ? 'text-emerald-700'
+                              : 'text-amber-700'
+                          }
+                        >
+                          {lead.hasBingPlaces ? 'On Bing' : 'No Bing'}
+                        </span>
                       </div>
 
                       {!showDiscovery ? (
