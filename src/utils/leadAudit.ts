@@ -6,6 +6,7 @@ import {
   EmailProviderType,
   GmbStatus,
   LeadNotesState,
+  PhotoAttributionItem,
   PitchChannel,
   PitchServiceFocus,
   PreScanLeadTarget,
@@ -18,7 +19,15 @@ import {
   TargetMatchMode,
   WebsiteType,
 } from '../types/lead';
-import { auth } from '../firebase';
+import { authorizedFetch } from '../firebase';
+import {
+  isQueueCancelledError,
+  isRateLimitError,
+  parseRetryAfterSeconds,
+  QueuePriority,
+  RateLimitError,
+  socialEnrichmentQueue,
+} from './rateLimitQueue';
 
 const SOCIAL_SITE_RULES: { label: string; hosts: string[] }[] = [
   { label: 'Instagram', hosts: ['instagram.com', 'instagr.am'] },
@@ -240,6 +249,7 @@ export const DEFAULT_AUDIT_FILTERS: AuditFiltersState = {
   reviews: 'all',
   ratingRange: 'all',
   pipeline: 'all',
+  tagFilter: 'all',
 };
 
 export const DEFAULT_AGENCY_PROFILE: AgencyProfile = {
@@ -336,8 +346,9 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
       ((place.regularOpeningHours.periods && place.regularOpeningHours.periods.length > 0) ||
         weekdayDescriptions.length > 0)
   );
-  const photos = place.photos ?? [];
+  const photos = Array.isArray(place.photos) ? place.photos : [];
   const photosCount = photos.length;
+  const photosVerified = Boolean(place.photosVerified || photosCount > 0);
 
   let previewPhotoUri: string | null = null;
   const photoUris: string[] = [];
@@ -434,14 +445,17 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
     }
   }
 
-  if (photosCount < 3) {
+  if (
+    (photosCount > 0 && photosCount < 3) ||
+    (photosCount === 0 && photosVerified)
+  ) {
     gaps.push({
       code: 'few_photos',
       label: photosCount === 0 ? 'No Photos' : `${photosCount} Photo${photosCount === 1 ? '' : 's'}`,
       severity: 'low',
       pitchAngle: 'Minimal storefront/service photos on their Google Business Profile.',
     });
-    if (photosCount === 0) {
+    if (photosCount === 0 && photosVerified) {
       gmbMissingChecks.push('Zero listing photos uploaded');
       gbpMissingWeight += 2;
     }
@@ -523,6 +537,7 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
     hasOpeningHours,
     weekdayDescriptions,
     photosCount,
+    photosVerified,
     previewPhotoUri,
     photoUris,
     previewPhotoAttributions,
@@ -590,118 +605,240 @@ export function auditPlaceToLead(place: any): BusinessLead | null {
   };
 }
 
+/**
+ * Re-synchronizes a lead's photo audit badges, GMB status, and opportunity labels
+ * whenever live Place Details photo hydration finishes so stale "No Photos" flags
+ * are immediately cleared when real GBP photos exist.
+ */
+export function recomputeLeadPhotosAudit(
+  lead: BusinessLead,
+  verifiedPhotosCount: number,
+  photoUris: string[],
+  attributions: PhotoAttributionItem[]
+): BusinessLead {
+  const nextCount = Math.max(lead.photosCount, verifiedPhotosCount);
+  const nextGaps = lead.gaps.filter((g) => g.code !== 'few_photos');
+  const nextMissingChecks = lead.gmbMissingChecks.filter(
+    (c) => c !== 'Zero listing photos uploaded'
+  );
+
+  if (nextCount < 3) {
+    nextGaps.push({
+      code: 'few_photos',
+      label:
+        nextCount === 0
+          ? 'No Photos'
+          : `${nextCount} Photo${nextCount === 1 ? '' : 's'}`,
+      severity: 'low',
+      pitchAngle:
+        'Minimal storefront/service photos on their Google Business Profile.',
+    });
+    if (nextCount === 0) {
+      nextMissingChecks.push('Zero listing photos uploaded');
+    }
+  }
+
+  const hasPhone = Boolean(lead.nationalPhone || lead.internationalPhone);
+  let gbpMissingWeight = 0;
+  if (!hasPhone) gbpMissingWeight += 2;
+  if (!lead.hasOpeningHours) gbpMissingWeight += 1;
+  if (lead.userRatingCount < 5) gbpMissingWeight += 1;
+  if (lead.rating !== null && lead.rating < 3.8) gbpMissingWeight += 1;
+  if (nextCount === 0) gbpMissingWeight += 2;
+  if (!lead.hasWebsite && gbpMissingWeight > 0) gbpMissingWeight += 1;
+
+  let gmbStatus: GmbStatus = 'optimized_gbp';
+  let gmbStatusLabel = 'Optimized GMB';
+  if (lead.hasGmbProfile === false) {
+    gmbStatus = 'unclaimed_risk';
+    gmbStatusLabel = 'No GMB Profile';
+  } else if (
+    (!lead.hasWebsite && !hasPhone) ||
+    (!hasPhone && !lead.hasOpeningHours) ||
+    gbpMissingWeight >= 3
+  ) {
+    gmbStatus = 'unclaimed_risk';
+    gmbStatusLabel = 'Unclaimed / Weak GMB';
+  } else if (gbpMissingWeight >= 2) {
+    gmbStatus = 'incomplete_gbp';
+    gmbStatusLabel = 'Incomplete GMB';
+  }
+
+  const opportunityTier: BusinessLead['opportunityTier'] = !lead.hasWebsite
+    ? 'prime_web'
+    : nextGaps.length > 0
+      ? 'profile_gap'
+      : 'complete';
+
+  const opportunityLabel =
+    lead.websiteType === 'social_only'
+      ? `Only ${lead.socialWebsitePlatform || 'Social'}`
+      : !lead.hasWebsite
+        ? 'No Website'
+        : nextGaps.length > 0
+          ? `${nextGaps.length} Profile Gap${nextGaps.length > 1 ? '' : 's'}`
+          : 'Complete Profile';
+
+  return {
+    ...lead,
+    photosCount: nextCount,
+    photosVerified: true,
+    previewPhotoUri: photoUris[0] ?? lead.previewPhotoUri,
+    photoUris: photoUris.length > 0 ? photoUris : lead.photoUris,
+    previewPhotoAttributions:
+      attributions.length > 0 ? attributions : lead.previewPhotoAttributions,
+    gaps: nextGaps,
+    gmbMissingChecks: nextMissingChecks,
+    gmbStatus,
+    gmbStatusLabel,
+    opportunityTier,
+    opportunityLabel,
+  };
+}
+
+function createEmptySocialEnrichment(
+  status: 'idle' | 'done' = 'done',
+  rateLimited = false
+): SocialEnrichmentState {
+  return {
+    status,
+    rateLimited: rateLimited || undefined,
+    websiteReachable: false,
+    ownerName: null,
+    ownerRole: null,
+    ownerEmail: null,
+    discoveredWebsite: null,
+    discoveredPhotoUri: null,
+    linkedinCompanyUrl: null,
+    linkedinProfiles: [],
+    email: null,
+    emails: [],
+    socials: {
+      instagram: null,
+      facebook: null,
+      linkedin: null,
+      youtube: null,
+      x: null,
+    },
+    searchSources: [],
+  };
+}
+
 export async function enrichLeadWebsiteSocials(params: {
   uid?: string | null;
   websiteUri?: string | null;
   businessName?: string;
   category?: string;
   address?: string;
+  priority?: QueuePriority;
+  dedupeKey?: string;
+  batchTag?: string;
 }): Promise<SocialEnrichmentState> {
+  const {
+    priority = 'normal',
+    dedupeKey,
+    batchTag,
+    ...apiPayload
+  } = params;
+
+  const computedDedupeKey =
+    dedupeKey ||
+    [
+      (apiPayload.websiteUri || '').trim().toLowerCase(),
+      (apiPayload.businessName || '').trim().toLowerCase(),
+      (apiPayload.address || '').trim().toLowerCase(),
+    ]
+      .filter(Boolean)
+      .join('|') ||
+    undefined;
+
   try {
-    const idToken = await auth.currentUser?.getIdToken();
-    const res = await fetch('/api/enrich/social', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    return await socialEnrichmentQueue.enqueue(
+      async () => {
+        const res = await authorizedFetch('/api/enrich/social', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            ...apiPayload,
+            tzOffsetMinutes: new Date().getTimezoneOffset(),
+          }),
+        });
+
+        if (res.status === 429) {
+          const errBody = (await res.json().catch(() => null)) as {
+            retryAfterSeconds?: unknown;
+            error?: string;
+          } | null;
+          const retryAfter = parseRetryAfterSeconds(res, errBody, 15);
+          throw new RateLimitError(retryAfter, errBody?.error, 429);
+        }
+
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const data = (await res.json()) as {
+          websiteReachable?: boolean;
+          ownerName?: string | null;
+          ownerRole?: string | null;
+          ownerEmail?: string | null;
+          discoveredWebsite?: string | null;
+          discoveredPhotoUri?: string | null;
+          linkedinCompanyUrl?: string | null;
+          linkedinProfiles?: SocialEnrichmentState['linkedinProfiles'];
+          email?: string | null;
+          emails?: string[];
+          socials?: {
+            instagram?: string | null;
+            facebook?: string | null;
+            linkedin?: string | null;
+            youtube?: string | null;
+            x?: string | null;
+          };
+          searchSources?: SearchSourceLink[];
+        };
+
+        return {
+          status: 'done',
+          websiteReachable: Boolean(data.websiteReachable),
+          ownerName: data.ownerName ?? null,
+          ownerRole: data.ownerRole ?? null,
+          ownerEmail: data.ownerEmail ?? null,
+          discoveredWebsite: data.discoveredWebsite ?? null,
+          discoveredPhotoUri: data.discoveredPhotoUri ?? null,
+          linkedinCompanyUrl: data.linkedinCompanyUrl ?? null,
+          linkedinProfiles: Array.isArray(data.linkedinProfiles)
+            ? data.linkedinProfiles
+            : [],
+          email: data.ownerEmail ?? data.email ?? null,
+          emails: data.emails ?? [],
+          socials: {
+            instagram: data.socials?.instagram ?? null,
+            facebook: data.socials?.facebook ?? null,
+            linkedin: data.socials?.linkedin ?? null,
+            youtube: data.socials?.youtube ?? null,
+            x: data.socials?.x ?? null,
+          },
+          searchSources: data.searchSources ?? [],
+        };
       },
-      body: JSON.stringify({
-        ...params,
-        tzOffsetMinutes: new Date().getTimezoneOffset(),
-      }),
-    });
-    if (res.status === 429) {
-      return {
-        status: 'done',
-        rateLimited: true,
-        websiteReachable: false,
-        ownerName: null,
-        ownerRole: null,
-        ownerEmail: null,
-        discoveredWebsite: null,
-        discoveredPhotoUri: null,
-        linkedinCompanyUrl: null,
-        linkedinProfiles: [],
-        email: null,
-        emails: [],
-        socials: {
-          instagram: null,
-          facebook: null,
-          linkedin: null,
-          youtube: null,
-          x: null,
-        },
-        searchSources: [],
-      };
+      {
+        priority,
+        dedupeKey: computedDedupeKey,
+        label: apiPayload.businessName || apiPayload.websiteUri || 'Business lead',
+        tag: batchTag,
+      }
+    );
+  } catch (err) {
+    if (isQueueCancelledError(err)) {
+      return createEmptySocialEnrichment('idle', false);
     }
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+    if (isRateLimitError(err)) {
+      return createEmptySocialEnrichment('idle', true);
     }
-    const data = (await res.json()) as {
-      websiteReachable?: boolean;
-      ownerName?: string | null;
-      ownerRole?: string | null;
-      ownerEmail?: string | null;
-      discoveredWebsite?: string | null;
-      discoveredPhotoUri?: string | null;
-      linkedinCompanyUrl?: string | null;
-      linkedinProfiles?: SocialEnrichmentState['linkedinProfiles'];
-      email?: string | null;
-      emails?: string[];
-      socials?: {
-        instagram?: string | null;
-        facebook?: string | null;
-        linkedin?: string | null;
-        youtube?: string | null;
-        x?: string | null;
-      };
-      searchSources?: SearchSourceLink[];
-    };
-    return {
-      status: 'done',
-      websiteReachable: Boolean(data.websiteReachable),
-      ownerName: data.ownerName ?? null,
-      ownerRole: data.ownerRole ?? null,
-      ownerEmail: data.ownerEmail ?? null,
-      discoveredWebsite: data.discoveredWebsite ?? null,
-      discoveredPhotoUri: data.discoveredPhotoUri ?? null,
-      linkedinCompanyUrl: data.linkedinCompanyUrl ?? null,
-      linkedinProfiles: Array.isArray(data.linkedinProfiles)
-        ? data.linkedinProfiles
-        : [],
-      email: data.ownerEmail ?? data.email ?? null,
-      emails: data.emails ?? [],
-      socials: {
-        instagram: data.socials?.instagram ?? null,
-        facebook: data.socials?.facebook ?? null,
-        linkedin: data.socials?.linkedin ?? null,
-        youtube: data.socials?.youtube ?? null,
-        x: data.socials?.x ?? null,
-      },
-      searchSources: data.searchSources ?? [],
-    };
-  } catch {
-    return {
-      status: 'done',
-      websiteReachable: false,
-      ownerName: null,
-      ownerRole: null,
-      ownerEmail: null,
-      discoveredWebsite: null,
-      discoveredPhotoUri: null,
-      linkedinCompanyUrl: null,
-      linkedinProfiles: [],
-      email: null,
-      emails: [],
-      socials: {
-        instagram: null,
-        facebook: null,
-        linkedin: null,
-        youtube: null,
-        x: null,
-      },
-      searchSources: [],
-    };
+    return createEmptySocialEnrichment('done', false);
   }
 }
 
@@ -720,12 +857,10 @@ export async function searchMultiEngineBusinesses(params: {
   onlySocialProfiles?: boolean;
 }): Promise<{ leads: BusinessLead[]; bingMatchedNames: string[] }> {
   try {
-    const idToken = await auth.currentUser?.getIdToken();
-    const res = await fetch('/api/search/multi-engine', {
+    const res = await authorizedFetch('/api/search/multi-engine', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
       },
       body: JSON.stringify(params),
     });
@@ -1086,6 +1221,7 @@ export function calculateLeadScore(lead: {
   internationalPhone: string | null;
   hasOpeningHours: boolean;
   photosCount: number;
+  photosVerified?: boolean;
   rating: number | null;
   userRatingCount: number;
 }): {
@@ -1108,7 +1244,10 @@ export function calculateLeadScore(lead: {
     breakdown.push({ label: 'Missing Opening Hours', points: 10 });
   }
 
-  if (lead.photosCount < 3) {
+  if (
+    (lead.photosCount > 0 && lead.photosCount < 3) ||
+    (lead.photosCount === 0 && lead.photosVerified === true)
+  ) {
     breakdown.push({ label: 'Minimal Profile Photos (<3)', points: 5 });
   }
 
@@ -1264,6 +1403,15 @@ export function applyAuditFilters(
       return false;
     }
 
+    // Custom CRM Tag filter
+    if (filters.tagFilter && filters.tagFilter !== 'all') {
+      const targetTag = filters.tagFilter.trim().toLowerCase();
+      const leadTags = tracker?.tags ?? [];
+      if (!leadTags.some((t) => t.label.trim().toLowerCase() === targetTag)) {
+        return false;
+      }
+    }
+
     if (needle) {
       const hay = [
         lead.name,
@@ -1275,6 +1423,7 @@ export function applyAuditFilters(
         lead.socialEnrichment?.email ?? '',
         ...(lead.socialEnrichment?.emails ?? []),
         tracker?.customEmail ?? '',
+        ...(tracker?.tags ?? []).map((t) => t.label),
       ]
         .join(' ')
         .toLowerCase();
@@ -1298,6 +1447,7 @@ export function countActiveAuditFilters(filters: AuditFiltersState): number {
   if (filters.reviews !== 'all') count++;
   if (filters.ratingRange !== 'all') count++;
   if (filters.pipeline !== 'all') count++;
+  if (filters.tagFilter && filters.tagFilter !== 'all') count++;
   return count;
 }
 
@@ -1563,6 +1713,7 @@ export function exportLeadsToCsv(
     'Opening Hours Listed',
     'Photos Count',
     'CRM Status',
+    'CRM Tags',
     'Notes',
     'Full Address',
     'Google Maps URL',
@@ -1615,6 +1766,7 @@ export function exportLeadsToCsv(
       lead.hasOpeningHours ? 'Yes' : 'No',
       lead.photosCount,
       tracker?.status ?? 'new',
+      (tracker?.tags ?? []).map((t) => t.label).join('; '),
       tracker?.notes ?? '',
       lead.formattedAddress,
       lead.googleMapsUri ?? '',

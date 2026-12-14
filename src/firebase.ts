@@ -9,6 +9,53 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+export async function getFirebaseAuthHeaders(
+  forceRefresh = false
+): Promise<Record<string, string>> {
+  if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+    try {
+      await auth.authStateReady();
+    } catch {
+      // Ignore auth readiness errors
+    }
+  }
+  const currentUser = auth.currentUser;
+  if (!currentUser) return {};
+  try {
+    const token = await currentUser.getIdToken(forceRefresh);
+    if (!token) return {};
+    return {
+      Authorization: `Bearer ${token}`,
+      'X-Firebase-Auth': token,
+    };
+  } catch {
+    return {};
+  }
+}
+
+export async function authorizedFetch(
+  input: RequestInfo | URL,
+  init: RequestInit = {}
+): Promise<Response> {
+  const buildInit = (authHeaders: Record<string, string>): RequestInit => {
+    const merged = new Headers(init.headers);
+    for (const [key, val] of Object.entries(authHeaders)) {
+      merged.set(key, val);
+    }
+    return { ...init, headers: merged };
+  };
+
+  const firstHeaders = await getFirebaseAuthHeaders(false);
+  const firstRes = await fetch(input, buildInit(firstHeaders));
+  if (firstRes.status === 401 && auth.currentUser) {
+    const refreshedHeaders = await getFirebaseAuthHeaders(true);
+    if (refreshedHeaders['X-Firebase-Auth']) {
+      return fetch(input, buildInit(refreshedHeaders));
+    }
+  }
+  return firstRes;
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',

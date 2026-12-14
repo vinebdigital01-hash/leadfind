@@ -85,6 +85,31 @@ service cloud.firestore {
         && (!('reviewedBy' in data) || data.reviewedBy == null || (data.reviewedBy is string && data.reviewedBy.size() <= 200));
     }
 
+    function isValidSearchLog(data, logId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'email', 'displayName', 'plan', 'searchType',
+          'query', 'normalizedQuery', 'keywords', 'location', 'normalizedLocation',
+          'resultsCount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'email', 'displayName', 'plan', 'searchType',
+          'query', 'normalizedQuery', 'keywords', 'location', 'normalizedLocation',
+          'resultsCount', 'createdAt'
+        ])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$') && data.id == logId
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 && data.uid == request.auth.uid
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 200 && data.email.lower() == request.auth.token.email.lower()
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.plan in ['free', 'weekly_99', 'monthly_199']
+        && data.searchType in ['places', 'social', 'multi_city']
+        && data.query is string && data.query.size() > 0 && data.query.size() <= 200
+        && data.normalizedQuery is string && data.normalizedQuery.size() > 0 && data.normalizedQuery.size() <= 200
+        && data.keywords is list && data.keywords.size() <= 12 && (data.keywords.size() == 0 || (data.keywords[0] is string && data.keywords[0].size() <= 60))
+        && data.location is string && data.location.size() <= 200
+        && data.normalizedLocation is string && data.normalizedLocation.size() <= 200
+        && data.resultsCount is int && data.resultsCount >= 0 && data.resultsCount <= 5000;
+    }
+
     function isValidAgencySettings(data, userId) {
       return data.keys().hasAll(['ownerUid', 'agencyName', 'senderName', 'offerSummary', 'emailProvider', 'whatsappProvider', 'updatedAt'])
         && data.keys().hasOnly([
@@ -129,7 +154,7 @@ service cloud.firestore {
           'opportunityTier', 'opportunityLabel', 'discoveredAt',
           'discoveredEmail', 'ownerName', 'ownerEmail', 'discoverySource',
           'socialLinks', 'gmbStatus', 'gmbStatusLabel',
-          'outreachCount', 'lastContactedAt', 'convertedAt', 'interactions',
+          'outreachCount', 'lastContactedAt', 'convertedAt', 'interactions', 'tags',
           'status', 'notes', 'updatedAt'
         ])
         && data.ownerUid is string && data.ownerUid.size() <= 128 && data.ownerUid == userId
@@ -147,6 +172,7 @@ service cloud.firestore {
         && (!('lastContactedAt' in data) || data.lastContactedAt == null || (data.lastContactedAt is string && data.lastContactedAt.size() <= 50))
         && (!('convertedAt' in data) || data.convertedAt == null || (data.convertedAt is string && data.convertedAt.size() <= 50))
         && (!('interactions' in data) || (data.interactions is list && data.interactions.size() <= 50 && (data.interactions.size() == 0 || data.interactions[0] is map)))
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 10 && (data.tags.size() == 0 || data.tags[0] is map)))
         && (!('category' in data) || (data.category is string && data.category.size() <= 120))
         && (!('formattedAddress' in data) || (data.formattedAddress is string && data.formattedAddress.size() <= 300))
         && (!('shortAddress' in data) || (data.shortAddress is string && data.shortAddress.size() <= 300))
@@ -162,6 +188,17 @@ service cloud.firestore {
       allow get: if isVerifiedOwner(adminUid);
       allow list: if false;
       allow write: if false;
+    }
+
+    match /search_logs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedSignedIn()
+        && isValidId(logId)
+        && isValidSearchLog(incoming(), logId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(logId);
     }
 
     match /subscriptions/{userId} {

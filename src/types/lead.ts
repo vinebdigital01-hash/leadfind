@@ -141,6 +141,7 @@ export interface AuditFiltersState {
   reviews: ReviewRangeFilter;
   ratingRange: RatingRangeFilter;
   pipeline: PipelineFilter;
+  tagFilter: string;
 }
 
 export type PitchChannel = 'whatsapp' | 'email' | 'call';
@@ -180,6 +181,7 @@ export interface BusinessLead {
   hasOpeningHours: boolean;
   weekdayDescriptions: string[];
   photosCount: number;
+  photosVerified?: boolean;
   previewPhotoUri: string | null;
   photoUris?: string[];
   previewPhotoAttributions: PhotoAttributionItem[];
@@ -251,9 +253,28 @@ export interface LeadInteraction {
   timestamp: string;
 }
 
+export type LeadTagColor =
+  | 'slate'
+  | 'red'
+  | 'orange'
+  | 'amber'
+  | 'emerald'
+  | 'teal'
+  | 'blue'
+  | 'indigo'
+  | 'purple'
+  | 'pink';
+
+export interface LeadTag {
+  id: string;
+  label: string;
+  color: LeadTagColor;
+}
+
 export interface LeadNotesState {
   status: LeadStatus;
   notes: string;
+  tags?: LeadTag[];
   customEmail?: string;
   ownerName?: string;
   ownerEmail?: string;
@@ -313,3 +334,81 @@ export interface RedditLeadPost {
   budgetSnippet: string | null;
   matchedServices: string[];
 }
+
+export interface TechStackAuditResult {
+  url: string;
+  finalUrl: string;
+  reachable: boolean;
+  https: boolean;
+  statusCode: number | null;
+  loadTimeMs: number | null;
+  speedTier: 'fast' | 'average' | 'slow' | 'unreachable';
+  mobileViewport: boolean;
+  hasTitle: boolean;
+  hasMetaDescription: boolean;
+  pageTitle: string | null;
+  cms: string | null;
+  technologies: string[];
+  pixels: {
+    metaPixel: boolean;
+    googleAnalytics: boolean;
+    googleTagManager: boolean;
+    googleAds: boolean;
+    tiktokPixel: boolean;
+    hotjar: boolean;
+    whatsappWidget: boolean;
+  };
+  pitchAngles: string[];
+  checkedAt: string;
+}
+
+export interface EmailVerificationResult {
+  email: string;
+  status: 'valid' | 'risky' | 'invalid';
+  reason: string;
+  hasMx: boolean;
+  mxHost: string | null;
+  isDisposable: boolean;
+  isRoleBased: boolean;
+}
+
+export interface FollowUpStep {
+  stepNumber: 1 | 2 | 3;
+  dayOffset: number;
+  label: string;
+  channel: 'email' | 'whatsapp';
+  subject: string;
+  body: string;
+  dueAt: string;
+  sentAt: string | null;
+}
+
+export interface FollowUpSequenceItem {
+  id: string;
+  leadId: string;
+  leadName: string;
+  category: string;
+  recipientEmail: string;
+  recipientPhone: string | null;
+  status: 'active' | 'paused' | 'completed' | 'stopped_replied';
+  enrolledAt: string;
+  steps: FollowUpStep[];
+}
+
+export interface SavedSearchAlert {
+  id: string;
+  label: string;
+  query: string;
+  locationLabel: string;
+  radiusMeters: number;
+  lat: number | null;
+  lng: number | null;
+  socialProfileSources: SocialProfilePlatform[];
+  onlySocialProfiles: boolean;
+  createdAt: string;
+  lastCheckedAt: string;
+  knownLeadKeys: string[];
+  lastNewCount: number;
+  lastNewNames: string[];
+}
+

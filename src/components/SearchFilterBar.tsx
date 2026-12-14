@@ -10,12 +10,14 @@ import {
   Search,
   SlidersHorizontal,
   Square,
+  Tag,
   X,
 } from 'lucide-react';
 import {
   AuditFiltersState,
   EmailFilter,
   HoursFilter,
+  LeadTag,
   ListingPresenceFilter,
   PhoneFilter,
   PipelineFilter,
@@ -34,6 +36,7 @@ import {
   PRE_SCAN_TARGET_OPTIONS,
   SEARCH_PRESETS,
 } from '../utils/leadAudit';
+import { getLeadTagStyle } from '../utils/leadTags';
 import {
   LocationAutocomplete,
   SelectedLocation,
@@ -52,6 +55,8 @@ interface SearchFilterBarProps {
   filteredLeadsCount: number;
   sortField: 'score' | 'opportunity' | 'name' | 'rating' | 'reviews';
   crmStatusCounts: Record<'all' | 'new' | 'shortlisted' | 'pitched' | 'replied' | 'booked', number>;
+  availableTags?: LeadTag[];
+  tagCounts?: Record<string, number>;
   onChangeCategory: (query: string, includedType?: string) => void;
   onSelectPreset: (preset: SearchPreset) => void;
   onChangeLocationText: (text: string) => void;
@@ -183,6 +188,8 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
   filteredLeadsCount,
   sortField,
   crmStatusCounts,
+  availableTags = [],
+  tagCounts = {},
   onChangeCategory,
   onSelectPreset,
   onChangeLocationText,
@@ -1114,6 +1121,74 @@ export const SearchFilterBar: React.FC<SearchFilterBarProps> = ({
             </select>
           </div>
         </div>
+
+        {/* Color-Coded CRM Tag Filter Row */}
+        {availableTags.length > 0 && (
+          <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-slate-500 whitespace-nowrap inline-flex items-center gap-1">
+              <Tag className="w-3.5 h-3.5 text-slate-400" />
+              CRM Tags:
+            </span>
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="Filter leads by custom CRM tag"
+            >
+              <button
+                type="button"
+                onClick={() => onChangeAuditFilters({ tagFilter: 'all' })}
+                className={`px-2 py-0.5 text-[11px] font-semibold rounded-md border transition-colors cursor-pointer ${
+                  !auditFilters.tagFilter || auditFilters.tagFilter === 'all'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                All Tags
+              </button>
+              {availableTags.map((tag) => {
+                const style = getLeadTagStyle(tag.color);
+                const key = tag.label.trim().toLowerCase();
+                const count = tagCounts[key] ?? 0;
+                const isSelected =
+                  (auditFilters.tagFilter || 'all').toLowerCase() === key;
+                return (
+                  <button
+                    key={tag.id || tag.label}
+                    type="button"
+                    onClick={() =>
+                      onChangeAuditFilters({
+                        tagFilter: isSelected ? 'all' : tag.label,
+                      })
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-semibold rounded-md border transition-colors cursor-pointer ${
+                      isSelected
+                        ? style.activeClass
+                        : count > 0
+                          ? style.badgeClass
+                          : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isSelected ? 'bg-white' : style.dotClass
+                      }`}
+                    />
+                    <span>{tag.label}</span>
+                    {count > 0 && (
+                      <span
+                        className={`text-[10px] font-mono tabular-nums ${
+                          isSelected ? 'text-white/85' : 'opacity-75'
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Precision Audit Filter Controls */}
         {auditFiltersExpanded && (

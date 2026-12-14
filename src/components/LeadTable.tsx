@@ -5,6 +5,7 @@ import {
   Bookmark,
   CheckCircle2,
   ExternalLink,
+  FileDown,
   Flame,
   Globe,
   Lock,
@@ -13,9 +14,12 @@ import {
   Phone,
   Search,
   Star,
+  Wand2,
 } from 'lucide-react';
 import { BusinessLead, LeadNotesState, LeadStatus } from '../types/lead';
 import { calculateLeadScore } from '../utils/leadAudit';
+import { getLeadTagStyle } from '../utils/leadTags';
+import { buildVineSitesHandoffUrl } from '../utils/vineSites';
 
 export type SortField = 'score' | 'opportunity' | 'name' | 'rating' | 'reviews';
 
@@ -48,6 +52,10 @@ interface LeadTableProps {
   hasUnlimitedPlan: boolean;
   canUseFilters?: boolean;
   canShowDiscoveryFeatures?: boolean;
+  agencyName?: string;
+  activeTagFilter?: string;
+  onFilterByTag?: (tagLabel: string) => void;
+  onDownloadPdfAudit?: (lead: BusinessLead) => void;
   onRequireUpgrade: (reason: string) => void;
 }
 
@@ -71,6 +79,10 @@ export const LeadTable: React.FC<LeadTableProps> = ({
   hasUnlimitedPlan,
   canUseFilters,
   canShowDiscoveryFeatures,
+  agencyName = 'Vine B Digital',
+  activeTagFilter = 'all',
+  onFilterByTag,
+  onDownloadPdfAudit,
   onRequireUpgrade,
 }) => {
   const allowFilterSort = canUseFilters ?? hasUnlimitedPlan;
@@ -239,6 +251,39 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                         <ExternalLink className="w-3 h-3 shrink-0 opacity-70" />
                       </a>
                     )}
+                    {tracker?.tags && tracker.tags.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {tracker.tags.map((tag) => {
+                          const style = getLeadTagStyle(tag.color);
+                          const isActiveTag =
+                            activeTagFilter.toLowerCase() ===
+                            tag.label.toLowerCase();
+                          return (
+                            <button
+                              key={tag.id || tag.label}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onFilterByTag?.(
+                                  isActiveTag ? 'all' : tag.label
+                                );
+                              }}
+                              title={`Filter pipeline by tag "${tag.label}"`}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                                isActiveTag ? style.activeClass : style.badgeClass
+                              }`}
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  isActiveTag ? 'bg-white' : style.dotClass
+                                }`}
+                              />
+                              <span>{tag.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -370,6 +415,35 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                     )}
                     {hasUnlimitedPlan && isShortlisted ? 'Saved' : 'Save'}
                   </button>
+                  <a
+                    href={buildVineSitesHandoffUrl(lead, agencyName, tracker, {
+                      mode: 'chat',
+                      autoGenerate: true,
+                    })}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Auto-build a demo website in Vine Sites with this lead's details"
+                    className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border inline-flex items-center gap-1.5 ${
+                      !lead.hasWebsite
+                        ? 'bg-indigo-600 border-indigo-600 text-white hover:bg-indigo-700'
+                        : 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
+                    }`}
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                    Demo Site
+                  </a>
+                  {onDownloadPdfAudit && (
+                    <button
+                      type="button"
+                      onClick={() => onDownloadPdfAudit(lead)}
+                      title={`Download branded PDF audit report for ${lead.name}`}
+                      aria-label={`Download branded PDF audit report for ${lead.name}`}
+                      className="min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg border bg-white border-slate-200 text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <FileDown className="w-3.5 h-3.5 text-blue-600" />
+                      PDF
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onOpenDrawer(lead)}
@@ -587,6 +661,39 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                         </a>
                       )}
                     </div>
+                    {tracker?.tags && tracker.tags.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {tracker.tags.map((tag) => {
+                          const style = getLeadTagStyle(tag.color);
+                          const isActiveTag =
+                            activeTagFilter.toLowerCase() ===
+                            tag.label.toLowerCase();
+                          return (
+                            <button
+                              key={tag.id || tag.label}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onFilterByTag?.(
+                                  isActiveTag ? 'all' : tag.label
+                                );
+                              }}
+                              title={`Filter pipeline by tag "${tag.label}"`}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors cursor-pointer ${
+                                isActiveTag ? style.activeClass : style.badgeClass
+                              }`}
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  isActiveTag ? 'bg-white' : style.dotClass
+                                }`}
+                              />
+                              <span>{tag.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </td>
 
                   <td className="px-3 py-3 align-top whitespace-nowrap">
@@ -852,6 +959,36 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                           />
                         )}
                       </button>
+
+                      <a
+                        href={buildVineSitesHandoffUrl(lead, agencyName, tracker, {
+                          mode: 'chat',
+                          autoGenerate: true,
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`Build live demo website for ${lead.name} in Vine Sites`}
+                        aria-label={`Build live demo website for ${lead.name} in Vine Sites`}
+                        className={`p-1.5 rounded-md border transition-colors inline-flex items-center ${
+                          !lead.hasWebsite
+                            ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+                            : 'bg-white border-slate-200 text-slate-500 hover:text-indigo-700 hover:border-indigo-200'
+                        }`}
+                      >
+                        <Wand2 className="w-3.5 h-3.5" />
+                      </a>
+
+                      {onDownloadPdfAudit && (
+                        <button
+                          type="button"
+                          onClick={() => onDownloadPdfAudit(lead)}
+                          title={`Download branded PDF audit report for ${lead.name}`}
+                          aria-label={`Download branded PDF audit report for ${lead.name}`}
+                          className="p-1.5 rounded-md border bg-white border-slate-200 text-slate-600 hover:text-blue-700 hover:border-blue-200 hover:bg-blue-50 transition-colors cursor-pointer"
+                        >
+                          <FileDown className="w-3.5 h-3.5" />
+                        </button>
+                      )}
 
                       <button
                         type="button"

@@ -3,6 +3,7 @@ import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import dns from 'dns/promises';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -10,6 +11,7 @@ import {
   discoverLinkedInDecisionMakers,
   LinkedInDecisionMaker,
 } from './linkedinDiscovery';
+import firebaseAppletConfig from './firebase-applet-config.json';
 
 dotenv.config();
 
@@ -1557,14 +1559,18 @@ let FIREBASE_WEB_API_KEY =
   process.env.FIREBASE_WEB_API_KEY ||
   process.env.FIREBASE_API_KEY ||
   process.env.VITE_FIREBASE_API_KEY ||
+  firebaseAppletConfig?.apiKey ||
   '';
 let FIREBASE_PROJECT_ID =
   process.env.FIREBASE_PROJECT_ID ||
   process.env.GCLOUD_PROJECT ||
   process.env.GOOGLE_CLOUD_PROJECT ||
+  firebaseAppletConfig?.projectId ||
   '';
 let FIRESTORE_DATABASE_ID =
-  process.env.FIRESTORE_DATABASE_ID || '(default)';
+  process.env.FIRESTORE_DATABASE_ID ||
+  firebaseAppletConfig?.firestoreDatabaseId ||
+  '(default)';
 
 try {
   for (const baseDir of [process.cwd(), __dirname, path.resolve(__dirname, '..')]) {
@@ -1582,7 +1588,7 @@ try {
     }
   }
 } catch {
-  // Ignore missing config
+  // Ignore missing config — static firebaseAppletConfig fallback is already loaded
 }
 
 const FIRESTORE_DOC_ROOT =
@@ -1622,10 +1628,165 @@ interface VerifiedFirebaseUser {
   idToken: string;
 }
 
+const FIREBASE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedFirebaseCerts: Record<string, string> | null = null;
+let cachedFirebaseCertsExpiresAt = 0;
+
+function decodeBase64UrlToBuffer(segment: string): Buffer {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  return Buffer.from(normalized + '='.repeat(padLen), 'base64');
+}
+
+async function fetchGoogleFirebaseCerts(
+  forceRefresh = false
+): Promise<Record<string, string> | null> {
+  const now = Date.now();
+  if (!forceRefresh && cachedFirebaseCerts && now < cachedFirebaseCertsExpiresAt) {
+    return cachedFirebaseCerts;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(FIREBASE_CERTS_URL, { signal: controller.signal });
+    if (!res.ok) return cachedFirebaseCerts;
+    const certs = (await res.json()) as Record<string, string>;
+    if (!certs || typeof certs !== 'object' || Object.keys(certs).length === 0) {
+      return cachedFirebaseCerts;
+    }
+    const cacheControl = res.headers.get('cache-control') || '';
+    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+    const maxAgeSec = maxAgeMatch
+      ? Math.max(60, Math.min(86400, Number(maxAgeMatch[1])))
+      : 3600;
+    cachedFirebaseCerts = certs;
+    cachedFirebaseCertsExpiresAt = now + maxAgeSec * 1000;
+    return certs;
+  } catch {
+    return cachedFirebaseCerts;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function verifyFirebaseIdTokenWithCerts(
+  token: string
+): Promise<VerifiedFirebaseUser | null> {
+  if (!FIREBASE_PROJECT_ID) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  let header: { alg?: string; kid?: string };
+  let payload: {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    user_id?: string;
+    email?: string;
+    name?: string;
+    email_verified?: boolean;
+    exp?: number;
+    iat?: number;
+    firebase?: { sign_in_provider?: string };
+  };
+  try {
+    header = JSON.parse(decodeBase64UrlToBuffer(parts[0]).toString('utf8'));
+    payload = JSON.parse(decodeBase64UrlToBuffer(parts[1]).toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return null;
+  }
+
+  let certs = await fetchGoogleFirebaseCerts(false);
+  let certPem = certs?.[header.kid];
+  if (!certPem) {
+    certs = await fetchGoogleFirebaseCerts(true);
+    certPem = certs?.[header.kid];
+  }
+  if (!certPem) return null;
+
+  const signingInput = `${parts[0]}.${parts[1]}`;
+  const signature = decodeBase64UrlToBuffer(parts[2]);
+  let validSig = false;
+  try {
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(signingInput);
+    verifier.end();
+    validSig = verifier.verify(certPem, signature);
+  } catch {
+    return null;
+  }
+  if (!validSig) return null;
+
+  const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const skewSec = 120;
+
+  if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+  if (payload.iss !== expectedIssuer) return null;
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
+    return null;
+  }
+  if (typeof payload.exp !== 'number' || payload.exp + skewSec < nowSec) {
+    return null;
+  }
+  if (typeof payload.iat !== 'number' || payload.iat - skewSec > nowSec) {
+    return null;
+  }
+
+  const isGoogleProvider = payload.firebase?.sign_in_provider === 'google.com';
+  const emailVerified = Boolean(payload.email_verified || isGoogleProvider);
+  if (!emailVerified) return null;
+
+  const rawEmail = typeof payload.email === 'string' ? payload.email.trim() : '';
+  return {
+    uid: payload.sub,
+    email: rawEmail.toLowerCase(),
+    rawEmail,
+    displayName: typeof payload.name === 'string' ? payload.name.trim() : undefined,
+    emailVerified,
+    idToken: token,
+  };
+}
+
+function extractFirebaseTokenFromRequest(req: Request): string {
+  const customHeaderRaw = req.headers['x-firebase-auth'];
+  const customHeader = Array.isArray(customHeaderRaw)
+    ? customHeaderRaw[0]
+    : customHeaderRaw;
+  if (typeof customHeader === 'string') {
+    const trimmed = customHeader.replace(/^Bearer\s+/i, '').trim();
+    if (trimmed.split('.').length === 3) return trimmed;
+  }
+
+  const authHeaderRaw = req.headers.authorization;
+  const authHeader = Array.isArray(authHeaderRaw)
+    ? authHeaderRaw[0]
+    : authHeaderRaw;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    const trimmed = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (trimmed) return trimmed;
+  }
+  return '';
+}
+
 async function verifyFirebaseBearerToken(req: Request): Promise<VerifiedFirebaseUser | null> {
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (!token || !FIREBASE_WEB_API_KEY) return null;
+  const token = extractFirebaseTokenFromRequest(req);
+  if (!token) return null;
+
+  // 1. Primary: Cryptographic RS256 verification via Google's official X.509 certificates
+  //    (zero dependency on API key referrer rules, fast cached lookup)
+  const verifiedViaCerts = await verifyFirebaseIdTokenWithCerts(token);
+  if (verifiedViaCerts) return verifiedViaCerts;
+
+  // 2. Fallback: Identity Toolkit accounts:lookup
+  if (!FIREBASE_WEB_API_KEY) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
   try {
     const r = await fetch(
       `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
@@ -1633,9 +1794,13 @@ async function verifyFirebaseBearerToken(req: Request): Promise<VerifiedFirebase
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idToken: token }),
+        signal: controller.signal,
       }
     );
-    if (!r.ok) return null;
+    if (!r.ok) {
+      console.warn('[auth] Identity Toolkit lookup failed with status:', r.status);
+      return null;
+    }
     const data = (await r.json()) as {
       users?: {
         localId?: string;
@@ -1643,21 +1808,32 @@ async function verifyFirebaseBearerToken(req: Request): Promise<VerifiedFirebase
         displayName?: string;
         emailVerified?: boolean;
         disabled?: boolean;
+        providerUserInfo?: { providerId?: string }[];
       }[];
     };
     const u = data.users?.[0];
-    if (!u?.localId || u.disabled || !u.emailVerified) return null;
+    const hasGoogleProvider = Boolean(
+      u?.providerUserInfo?.some((p) => p.providerId === 'google.com')
+    );
+    const verifiedEmail = Boolean(u?.emailVerified || hasGoogleProvider);
+    if (!u?.localId || u.disabled || !verifiedEmail) return null;
     const rawEmail = (u.email || '').trim();
     return {
       uid: u.localId,
       email: rawEmail.toLowerCase(),
       rawEmail,
       displayName: typeof u.displayName === 'string' ? u.displayName.trim() : undefined,
-      emailVerified: Boolean(u.emailVerified),
+      emailVerified: verifiedEmail,
       idToken: token,
     };
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[auth] Firebase token verification failed:',
+      err instanceof Error ? err.message : 'unknown'
+    );
     return null;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -4148,6 +4324,7 @@ export function createApiApp(): express.Express {
         hasPhone?: boolean;
         hasOpeningHours?: boolean;
         photosCount?: number;
+        photosVerified?: boolean;
         gmbStatusLabel?: string;
         gmbMissingChecks?: string[];
         missingGaps?: string[];
@@ -4219,7 +4396,13 @@ export function createApiApp(): express.Express {
     if (!lead.hasWebsite) missingAssets.push('No official website');
     if (!lead.hasPhone) missingAssets.push('No phone number on Google Maps');
     if (!lead.hasOpeningHours) missingAssets.push('Missing opening hours');
-    if ((lead.photosCount ?? 0) < 3) missingAssets.push(`Only ${lead.photosCount ?? 0} listing photos`);
+    const photoCountVal = lead.photosCount ?? 0;
+    if (
+      (photoCountVal > 0 && photoCountVal < 3) ||
+      (photoCountVal === 0 && lead.photosVerified === true)
+    ) {
+      missingAssets.push(`Only ${photoCountVal} listing photos`);
+    }
     if (lead.gmbMissingChecks && lead.gmbMissingChecks.length > 0) {
       missingAssets.push(...lead.gmbMissingChecks);
     }
@@ -4874,7 +5057,7 @@ export function createApiApp(): express.Express {
         return;
       }
       const name = String(req.query.name || '').trim();
-      if (!/^places\/[A-Za-z0-9_-]{4,200}\/photos\/[A-Za-z0-9_-]{4,300}$/.test(name)) {
+      if (!/^places\/[A-Za-z0-9_-]{4,256}\/photos\/[A-Za-z0-9_-]{4,1024}$/.test(name)) {
         res.status(400).send('Invalid photo resource name');
         return;
       }
@@ -4935,12 +5118,16 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'Invalid placeId format.' });
         return;
       }
+      const includePhotos = String(req.query.includePhotos || '') === '1';
+      const fieldMask = includePhotos
+        ? 'id,displayName,formattedAddress,location,viewport,photos'
+        : 'id,displayName,formattedAddress,location,viewport';
       const response = await fetch(
         `https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`,
         {
           headers: {
             'X-Goog-Api-Key': PLACES_API_KEY,
-            'X-Goog-FieldMask': 'id,displayName,formattedAddress,location,viewport',
+            'X-Goog-FieldMask': fieldMask,
           },
         }
       );
@@ -5295,7 +5482,52 @@ export function createApiApp(): express.Express {
               });
             });
 
-      res.json({ places: filteredPlaces.slice(0, targetTotal), knownGmbNames });
+      const finalPlaces = filteredPlaces.slice(0, targetTotal);
+
+      // Google Places searchText often omits `photos` even when a GBP has photos on Google Maps.
+      // Verify real photos via Place Details for places returned with empty/missing `photos` so we never falsely report "No Photos".
+      const missingPhotoCandidates = finalPlaces
+        .filter((p) => {
+          const pid = typeof p.id === 'string' ? p.id.trim() : '';
+          const ph = Array.isArray(p.photos) ? p.photos : [];
+          return Boolean(pid && /^[A-Za-z0-9_-]{4,256}$/.test(pid) && ph.length === 0);
+        })
+        .slice(0, 20);
+
+      if (missingPhotoCandidates.length > 0 && PLACES_API_KEY) {
+        await runWithConcurrency(missingPhotoCandidates, 8, async (place) => {
+          const pid = String(place.id).trim();
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 2500);
+          try {
+            const detailResp = await fetch(
+              `https://places.googleapis.com/v1/places/${encodeURIComponent(pid)}`,
+              {
+                headers: {
+                  'X-Goog-Api-Key': PLACES_API_KEY,
+                  'X-Goog-FieldMask': 'photos',
+                },
+                signal: controller.signal,
+              }
+            );
+            if (detailResp.ok) {
+              const detailData = (await detailResp.json()) as {
+                photos?: unknown[];
+              };
+              place.photos = Array.isArray(detailData?.photos)
+                ? detailData.photos
+                : [];
+              place.photosVerified = true;
+            }
+          } catch {
+            // Keep photosVerified false so frontend never falsely flags "No Photos"
+          } finally {
+            clearTimeout(timeout);
+          }
+        });
+      }
+
+      res.json({ places: finalPlaces, knownGmbNames });
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }
@@ -7776,6 +8008,532 @@ export function createApiApp(): express.Express {
     }
 
     res.status(400).json({ ok: false, error: 'Unsupported WhatsApp provider selected.' });
+  });
+
+  // Live Tech-Stack, Speed, SSL & Ad-Pixel Detector
+  app.post('/api/audit/tech-stack', async (req: Request, res: Response) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in required to run website tech audits.' });
+      return;
+    }
+
+    const rateCheck = enforceMultiWindowLimit([
+      {
+        key: `tech_audit_min:${verifiedUser.uid}`,
+        max: 25,
+        windowMs: MINUTE_MS,
+        label: 'minute',
+      },
+      {
+        key: `tech_audit_hr:${verifiedUser.uid}`,
+        max: 180,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      },
+    ]);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Tech audit pace limit reached. Try again in ${formatRetryWait(rateCheck.retryAfterSeconds)}.`,
+      });
+      return;
+    }
+
+    const { url } = req.body as { url?: string };
+    const rawUrl = typeof url === 'string' ? url.trim() : '';
+    const normalizedInput =
+      rawUrl && !/^https?:\/\//i.test(rawUrl) ? `https://${rawUrl}` : rawUrl;
+    const initialParsed = validatePublicHttpUrl(normalizedInput);
+    if (!initialParsed) {
+      res.status(400).json({ ok: false, error: 'A valid public website URL is required.' });
+      return;
+    }
+
+    const startedAt = Date.now();
+    let currentUrl = initialParsed.toString();
+    let finalResponse: globalThis.Response | null = null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6500);
+
+    try {
+      for (let hop = 0; hop < 3; hop++) {
+        const resp = await fetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          },
+        });
+        if (resp.status >= 300 && resp.status < 400) {
+          const loc = resp.headers.get('location');
+          if (!loc) {
+            finalResponse = resp;
+            break;
+          }
+          const nextResolved = new URL(loc, currentUrl).toString();
+          const safeNext = validatePublicHttpUrl(nextResolved);
+          if (!safeNext) {
+            res.status(400).json({ ok: false, error: 'Website redirected to a non-public host.' });
+            return;
+          }
+          currentUrl = safeNext.toString();
+          continue;
+        }
+        finalResponse = resp;
+        break;
+      }
+
+      const loadTimeMs = Math.max(1, Date.now() - startedAt);
+      if (!finalResponse) {
+        res.json({
+          ok: true,
+          audit: {
+            url: initialParsed.toString(),
+            finalUrl: currentUrl,
+            reachable: false,
+            https: currentUrl.startsWith('https://'),
+            statusCode: null,
+            loadTimeMs,
+            speedTier: 'unreachable',
+            mobileViewport: false,
+            hasTitle: false,
+            hasMetaDescription: false,
+            pageTitle: null,
+            cms: null,
+            technologies: [],
+            pixels: {
+              metaPixel: false,
+              googleAnalytics: false,
+              googleTagManager: false,
+              googleAds: false,
+              tiktokPixel: false,
+              hotjar: false,
+              whatsappWidget: false,
+            },
+            pitchAngles: ['Website failed to respond — strong pitch for a fast, modern rebuild & hosting fix.'],
+            checkedAt: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const rawText = (await finalResponse.text().catch(() => '')).slice(0, 350_000);
+      const htmlLower = rawText.toLowerCase();
+      const serverHeader = (finalResponse.headers.get('server') || '').toLowerCase();
+      const poweredBy = (finalResponse.headers.get('x-powered-by') || '').toLowerCase();
+      const https = currentUrl.startsWith('https://');
+      const statusCode = finalResponse.status;
+      const reachable = statusCode >= 200 && statusCode < 400;
+
+      const mobileViewport = /<meta[^>]+name=["']viewport["'][^>]*>/i.test(rawText);
+      const titleMatch = rawText.match(/<title[^>]*>([\s\S]{1,160}?)<\/title>/i);
+      const pageTitle = titleMatch
+        ? titleMatch[1].replace(/\s+/g, ' ').replace(/<[^>]+>/g, '').trim()
+        : null;
+      const hasTitle = Boolean(pageTitle && pageTitle.length >= 2);
+      const hasMetaDescription =
+        /<meta[^>]+name=["']description["'][^>]*content=["'][^"']{10,}["']/i.test(rawText) ||
+        /<meta[^>]+content=["'][^"']{10,}["'][^>]*name=["']description["']/i.test(rawText);
+
+      const technologies: string[] = [];
+      let cms: string | null = null;
+      const addTech = (label: string, isCms = false) => {
+        if (!technologies.includes(label)) technologies.push(label);
+        if (isCms && !cms) cms = label;
+      };
+
+      if (htmlLower.includes('wp-content') || htmlLower.includes('wp-includes') || htmlLower.includes('wordpress')) {
+        addTech('WordPress', true);
+      }
+      if (htmlLower.includes('woocommerce')) addTech('WooCommerce');
+      if (htmlLower.includes('elementor')) addTech('Elementor');
+      if (htmlLower.includes('cdn.shopify.com') || htmlLower.includes('shopify.theme')) {
+        addTech('Shopify', true);
+      }
+      if (htmlLower.includes('wixstatic.com') || htmlLower.includes('wix.com')) {
+        addTech('Wix', true);
+      }
+      if (htmlLower.includes('squarespace.com') || htmlLower.includes('static1.squarespace.com')) {
+        addTech('Squarespace', true);
+      }
+      if (htmlLower.includes('webflow.com') || htmlLower.includes('w-webflow-badge')) {
+        addTech('Webflow', true);
+      }
+      if (htmlLower.includes('__next_data__') || htmlLower.includes('/_next/static') || poweredBy.includes('next.js')) {
+        addTech('Next.js', true);
+      } else if (htmlLower.includes('react-dom') || htmlLower.includes('data-reactroot')) {
+        addTech('React');
+      }
+      if (htmlLower.includes('tailwind')) addTech('Tailwind CSS');
+      if (htmlLower.includes('bootstrap')) addTech('Bootstrap');
+      if (htmlLower.includes('jquery')) addTech('jQuery');
+      if (serverHeader.includes('cloudflare') || finalResponse.headers.has('cf-ray')) {
+        addTech('Cloudflare');
+      }
+
+      const pixels = {
+        metaPixel:
+          htmlLower.includes('fbevents.js') ||
+          htmlLower.includes('fbq(') ||
+          htmlLower.includes('facebook.com/tr?'),
+        googleAnalytics:
+          htmlLower.includes('googletagmanager.com/gtag/js') ||
+          htmlLower.includes('google-analytics.com') ||
+          /\bgtag\s*\(\s*['"]config['"]\s*,\s*['"]g-/i.test(rawText),
+        googleTagManager:
+          htmlLower.includes('googletagmanager.com/gtm.js') ||
+          /\bgtm-[a-z0-9]{5,}/i.test(rawText),
+        googleAds:
+          htmlLower.includes('googleadservices.com') ||
+          /\bgtag\s*\(\s*['"]config['"]\s*,\s*['"]aw-/i.test(rawText),
+        tiktokPixel:
+          htmlLower.includes('analytics.tiktok.com') || htmlLower.includes('ttq.load'),
+        hotjar: htmlLower.includes('static.hotjar.com') || htmlLower.includes('hj('),
+        whatsappWidget:
+          htmlLower.includes('wa.me/') ||
+          htmlLower.includes('api.whatsapp.com') ||
+          htmlLower.includes('whatsapp-widget') ||
+          htmlLower.includes('elfsight-app-whatsapp'),
+      };
+
+      if (pixels.whatsappWidget) addTech('WhatsApp Chat');
+
+      const speedTier: 'fast' | 'average' | 'slow' | 'unreachable' = !reachable
+        ? 'unreachable'
+        : loadTimeMs < 900
+          ? 'fast'
+          : loadTimeMs < 2200
+            ? 'average'
+            : 'slow';
+
+      const pitchAngles: string[] = [];
+      if (!reachable) {
+        pitchAngles.push(`Website returned HTTP ${statusCode} — urgent website repair & redesign pitch.`);
+      }
+      if (!https) {
+        pitchAngles.push('Not using HTTPS/SSL ("Not Secure" warning in Chrome) — instant trust & security fix.');
+      }
+      if (speedTier === 'slow') {
+        pitchAngles.push(`Slow server response (${(loadTimeMs / 1000).toFixed(1)}s) — pitch speed optimization & modern landing page.`);
+      }
+      if (!mobileViewport) {
+        pitchAngles.push('Missing mobile viewport tag — site looks broken on smartphones (mobile-first redesign pitch).');
+      }
+      if (!hasMetaDescription) {
+        pitchAngles.push('Missing SEO meta description — easy Local SEO quick-win pitch.');
+      }
+      if (!pixels.metaPixel) {
+        pitchAngles.push('No Meta/Facebook Pixel detected — not retargeting visitors (pitch Meta Ads + pixel setup).');
+      }
+      if (!pixels.googleAds && !pixels.googleAnalytics) {
+        pitchAngles.push('No Google Analytics or Google Ads conversion tracking installed — pitch performance tracking & local search ads.');
+      }
+      if (!pixels.whatsappWidget) {
+        pitchAngles.push('No WhatsApp click-to-chat button on website — pitch instant WhatsApp lead-capture automation.');
+      }
+
+      res.json({
+        ok: true,
+        audit: {
+          url: initialParsed.toString(),
+          finalUrl: currentUrl,
+          reachable,
+          https,
+          statusCode,
+          loadTimeMs,
+          speedTier,
+          mobileViewport,
+          hasTitle,
+          hasMetaDescription,
+          pageTitle,
+          cms: cms || 'Custom / Static HTML',
+          technologies,
+          pixels,
+          pitchAngles,
+          checkedAt: new Date().toISOString(),
+        },
+      });
+    } catch {
+      res.json({
+        ok: true,
+        audit: {
+          url: initialParsed.toString(),
+          finalUrl: currentUrl,
+          reachable: false,
+          https: currentUrl.startsWith('https://'),
+          statusCode: null,
+          loadTimeMs: Date.now() - startedAt,
+          speedTier: 'unreachable',
+          mobileViewport: false,
+          hasTitle: false,
+          hasMetaDescription: false,
+          pageTitle: null,
+          cms: null,
+          technologies: [],
+          pixels: {
+            metaPixel: false,
+            googleAnalytics: false,
+            googleTagManager: false,
+            googleAds: false,
+            tiktokPixel: false,
+            hotjar: false,
+            whatsappWidget: false,
+          },
+          pitchAngles: ['Website timed out or blocked connection — prime candidate for a fast, reliable website rebuild.'],
+          checkedAt: new Date().toISOString(),
+        },
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // Bulk Email Verifier (Syntax + Disposable + Role Check + Real DNS MX Lookup)
+  const DISPOSABLE_EMAIL_DOMAINS = new Set([
+    'mailinator.com',
+    'tempmail.com',
+    'temp-mail.org',
+    'guerrillamail.com',
+    'guerrillamail.net',
+    'yopmail.com',
+    '10minutemail.com',
+    'throwawaymail.com',
+    'trashmail.com',
+    'sharklasers.com',
+    'dispostable.com',
+    'getnada.com',
+    'maildrop.cc',
+    'fakeinbox.com',
+    'mintemail.com',
+    'mohmal.com',
+  ]);
+  const ROLE_BASED_PREFIXES = new Set([
+    'info',
+    'contact',
+    'support',
+    'admin',
+    'sales',
+    'hello',
+    'help',
+    'office',
+    'team',
+    'billing',
+    'accounts',
+    'enquiry',
+    'enquiries',
+    'inquiry',
+    'care',
+    'service',
+    'hr',
+    'jobs',
+    'careers',
+    'noreply',
+    'no-reply',
+    'donotreply',
+    'webmaster',
+    'postmaster',
+  ]);
+
+  app.post('/api/email/verify', async (req: Request, res: Response) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: 'Sign in required to verify emails.' });
+      return;
+    }
+
+    const rateCheck = enforceMultiWindowLimit([
+      {
+        key: `email_verify_min:${verifiedUser.uid}`,
+        max: 20,
+        windowMs: MINUTE_MS,
+        label: 'minute',
+      },
+      {
+        key: `email_verify_hr:${verifiedUser.uid}`,
+        max: 120,
+        windowMs: SEARCH_WINDOW_MS,
+        label: 'hour',
+      },
+    ]);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Email verification pace limit reached. Try again in ${formatRetryWait(rateCheck.retryAfterSeconds)}.`,
+      });
+      return;
+    }
+
+    const { emails } = req.body as { emails?: unknown };
+    if (!Array.isArray(emails) || emails.length === 0) {
+      res.status(400).json({ ok: false, error: 'Provide at least one email address to verify.' });
+      return;
+    }
+
+    const cleanList = Array.from(
+      new Set(
+        emails
+          .filter((e): e is string => typeof e === 'string')
+          .map((e) => e.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    ).slice(0, 50);
+
+    const mxCache = new Map<string, { hasMx: boolean; mxHost: string | null }>();
+
+    const lookupDomainMx = async (
+      domain: string
+    ): Promise<{ hasMx: boolean; mxHost: string | null }> => {
+      if (mxCache.has(domain)) return mxCache.get(domain)!;
+      if (
+        !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain) ||
+        isPrivateOrLocalHostname(domain)
+      ) {
+        const resObj = { hasMx: false, mxHost: null };
+        mxCache.set(domain, resObj);
+        return resObj;
+      }
+
+      const timeoutPromise = new Promise<null>((resolve) =>
+        setTimeout(() => resolve(null), 3500)
+      );
+      try {
+        const records = await Promise.race([
+          dns.resolveMx(domain).catch(() => null),
+          timeoutPromise,
+        ]);
+        if (Array.isArray(records) && records.length > 0) {
+          const sorted = [...records].sort((a, b) => a.priority - b.priority);
+          const resObj = {
+            hasMx: true,
+            mxHost: sorted[0]?.exchange || null,
+          };
+          mxCache.set(domain, resObj);
+          return resObj;
+        }
+        // Fallback: RFC 5321 allows A record mail delivery if MX is absent
+        const aRecords = await Promise.race([
+          dns.resolve4(domain).catch(() => null),
+          timeoutPromise,
+        ]);
+        if (Array.isArray(aRecords) && aRecords.length > 0) {
+          const resObj = { hasMx: true, mxHost: `${domain} (A record)` };
+          mxCache.set(domain, resObj);
+          return resObj;
+        }
+      } catch {
+        // Fall through as invalid
+      }
+      const resObj = { hasMx: false, mxHost: null };
+      mxCache.set(domain, resObj);
+      return resObj;
+    };
+
+    const results: {
+      email: string;
+      status: 'valid' | 'risky' | 'invalid';
+      reason: string;
+      hasMx: boolean;
+      mxHost: string | null;
+      isDisposable: boolean;
+      isRoleBased: boolean;
+    }[] = [];
+
+    await runWithConcurrency(cleanList, 8, async (email) => {
+      const validSyntax =
+        email.length <= 254 &&
+        !email.includes('..') &&
+        /^[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,253}\.[a-z]{2,}$/i.test(email);
+      if (!validSyntax) {
+        results.push({
+          email,
+          status: 'invalid',
+          reason: 'Invalid email format',
+          hasMx: false,
+          mxHost: null,
+          isDisposable: false,
+          isRoleBased: false,
+        });
+        return;
+      }
+      const [localPart, domain] = email.split('@');
+      const isDisposable = DISPOSABLE_EMAIL_DOMAINS.has(domain);
+      const isRoleBased = ROLE_BASED_PREFIXES.has(localPart);
+
+      if (isDisposable) {
+        results.push({
+          email,
+          status: 'invalid',
+          reason: 'Disposable / temporary inbox domain',
+          hasMx: false,
+          mxHost: null,
+          isDisposable: true,
+          isRoleBased,
+        });
+        return;
+      }
+
+      if (localPart === 'noreply' || localPart === 'no-reply' || localPart === 'donotreply') {
+        results.push({
+          email,
+          status: 'invalid',
+          reason: 'Do-not-reply address (cannot receive outreach)',
+          hasMx: false,
+          mxHost: null,
+          isDisposable: false,
+          isRoleBased: true,
+        });
+        return;
+      }
+
+      const mx = await lookupDomainMx(domain);
+      if (!mx.hasMx) {
+        results.push({
+          email,
+          status: 'invalid',
+          reason: 'No mail server (MX) found for domain — will bounce',
+          hasMx: false,
+          mxHost: null,
+          isDisposable: false,
+          isRoleBased,
+        });
+        return;
+      }
+
+      if (isRoleBased) {
+        results.push({
+          email,
+          status: 'risky',
+          reason: `Valid MX (${mx.mxHost || domain}), generic role inbox`,
+          hasMx: true,
+          mxHost: mx.mxHost,
+          isDisposable: false,
+          isRoleBased: true,
+        });
+        return;
+      }
+
+      results.push({
+        email,
+        status: 'valid',
+        reason: `Verified mail server (${mx.mxHost || domain})`,
+        hasMx: true,
+        mxHost: mx.mxHost,
+        isDisposable: false,
+        isRoleBased: false,
+      });
+    });
+
+    const ordered = cleanList
+      .map((e) => results.find((r) => r.email === e))
+      .filter((r): r is NonNullable<typeof r> => Boolean(r));
+
+    res.json({ ok: true, results: ordered });
   });
 
   return app;

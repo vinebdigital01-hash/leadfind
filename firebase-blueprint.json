@@ -75,6 +75,7 @@
         "lastContactedAt": { "type": "string", "maxLength": 50 },
         "convertedAt": { "type": "string", "maxLength": 50 },
         "interactions": { "type": "array", "description": "Chronological outreach and lifecycle interactions." },
+        "tags": { "type": "array", "description": "Up to 10 custom color-coded CRM tag labels ({ id, label, color })." },
         "status": { "type": "string", "enum": ["new", "shortlisted", "pitched", "replied", "booked"] },
         "notes": { "type": "string", "maxLength": 2000 },
         "updatedAt": { "type": "string" }
@@ -116,6 +117,27 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["utr", "uid", "email", "plan", "amountInr", "status", "submittedAt", "updatedAt"]
+    },
+    "SearchLog": {
+      "title": "User Search Activity Log",
+      "description": "Immutable record of a user search query, extracted keywords, location, and timestamp readable only by admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "plan": { "type": "string", "enum": ["free", "weekly_99", "monthly_199"] },
+        "searchType": { "type": "string", "enum": ["places", "social", "multi_city"] },
+        "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "normalizedQuery": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "keywords": { "type": "array", "description": "Up to 12 normalized search keyword tokens." },
+        "location": { "type": "string", "maxLength": 200 },
+        "normalizedLocation": { "type": "string", "maxLength": 200 },
+        "resultsCount": { "type": "integer" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "uid", "email", "displayName", "plan", "searchType", "query", "normalizedQuery", "keywords", "location", "normalizedLocation", "resultsCount", "createdAt"]
     }
   },
   "firestore": {
@@ -138,6 +160,10 @@
     "/payment_requests/{utr}": {
       "schema": { "$ref": "#/entities/PaymentUtrRequest" },
       "description": "Submitted 12-digit UPI UTR requests readable by owner/admin, creatable as pending by verified users, and approvable/rejectable only by admin."
+    },
+    "/search_logs/{logId}": {
+      "schema": { "$ref": "#/entities/SearchLog" },
+      "description": "User search activity logs appendable only by the verified authenticated user for their own UID/email and readable/listable strictly by admin."
     }
   }
 }

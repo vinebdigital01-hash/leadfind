@@ -8,13 +8,17 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Cpu,
   ExternalLink,
   Eye,
+  FileText,
   Globe,
   Image as ImageIcon,
   Linkedin,
+  Loader2,
   Lock,
   Mail,
+  MailCheck,
   MapPin,
   MessageCircle,
   Phone,
@@ -23,20 +27,26 @@ import {
   Send,
   Settings2,
   Share2,
+  ShieldCheck,
   Sparkles,
   Star,
   User,
+  Wand2,
   X,
+  Zap,
 } from 'lucide-react';
-import { auth } from '../firebase';
+import { authorizedFetch } from '../firebase';
 import {
   AgencyProfile,
   BusinessLead,
+  EmailVerificationResult,
   LeadInteractionType,
   LeadNotesState,
   LeadStatus,
+  LeadTag,
   PitchChannel,
   PitchServiceFocus,
+  TechStackAuditResult,
 } from '../types/lead';
 import {
   AGENCY_PITCH_SERVICES,
@@ -45,7 +55,11 @@ import {
   getEmailProviderLabel,
   sanitizePhoneForWhatsApp,
 } from '../utils/leadAudit';
+import { runTechStackAudit, verifyEmailsBatch } from '../utils/growthTools';
+import { buildVineSitesHandoffUrl } from '../utils/vineSites';
+import { BrandedAuditReportModal } from './BrandedAuditReportModal';
 import { LeadEngagementDashboard } from './LeadEngagementDashboard';
+import { LeadTagPicker } from './LeadTagPicker';
 
 interface LeadDetailDrawerProps {
   lead: BusinessLead | null;
@@ -54,6 +68,7 @@ interface LeadDetailDrawerProps {
   tracker: LeadNotesState | undefined;
   hasUnlimitedPlan: boolean;
   canShowDiscoveryFeatures?: boolean;
+  isEnrolledInSequence?: boolean;
   onRequireUpgrade: (reason: string) => void;
   onClose: () => void;
   onUpdateTracker: (leadId: string, patch: Partial<LeadNotesState>) => void;
@@ -66,6 +81,15 @@ interface LeadDetailDrawerProps {
   onMarkConverted: (leadId: string) => void;
   onOpenAgencySettings: (tab?: 'identity' | 'email' | 'whatsapp') => void;
   onScanLeadSocials: (lead: BusinessLead) => Promise<void>;
+  onEnrollSequence?: (
+    lead: BusinessLead,
+    recipientEmail: string,
+    channel: 'email' | 'whatsapp',
+    ownerName?: string | null
+  ) => void;
+  availableTags?: LeadTag[];
+  onToggleLeadTag?: (leadId: string, tag: LeadTag) => void;
+  onCreateCustomTag?: (leadId: string, tag: LeadTag) => void;
 }
 
 const STATUS_OPTIONS: { value: LeadStatus; label: string }[] = [
@@ -88,6 +112,7 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
   tracker,
   hasUnlimitedPlan,
   canShowDiscoveryFeatures,
+  isEnrolledInSequence,
   onRequireUpgrade,
   onClose,
   onUpdateTracker,
@@ -95,6 +120,10 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
   onMarkConverted,
   onOpenAgencySettings,
   onScanLeadSocials,
+  onEnrollSequence,
+  availableTags = [],
+  onToggleLeadTag,
+  onCreateCustomTag,
 }) => {
   const showDiscovery = canShowDiscoveryFeatures ?? hasUnlimitedPlan;
   const [channel, setChannel] = useState<PitchChannel>('whatsapp');
@@ -125,12 +154,26 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
   const [draftNotes, setDraftNotes] = useState('');
   const [notesSavedToast, setNotesSavedToast] = useState(false);
 
+  const [techAudit, setTechAudit] = useState<TechStackAuditResult | null>(null);
+  const [techAuditLoading, setTechAuditLoading] = useState(false);
+  const [techAuditError, setTechAuditError] = useState<string | null>(null);
+  const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [emailVerifyResult, setEmailVerifyResult] =
+    useState<EmailVerificationResult | null>(null);
+  const [emailVerifyLoading, setEmailVerifyLoading] = useState(false);
+
   useEffect(() => {
     if (!lead) return;
     setPhotoIdx(0);
     setFailedPhotoUrls({});
     setDispatchNotice(null);
     setNotesSavedToast(false);
+    setTechAudit(null);
+    setTechAuditError(null);
+    setTechAuditLoading(false);
+    setReportModalOpen(false);
+    setEmailVerifyResult(null);
+    setEmailVerifyLoading(false);
     setDraftStatus(tracker?.status ?? 'new');
     setDraftNotes(tracker?.notes ?? '');
     const initialEmail =
@@ -145,6 +188,74 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
     lead?.socialEnrichment?.ownerEmail,
     lead?.socialEnrichment?.email,
   ]);
+
+  const handleRunTechAudit = async () => {
+    const targetUrl =
+      lead?.websiteUri || lead?.socialEnrichment?.discoveredWebsite || '';
+    if (!targetUrl) {
+      setTechAuditError(
+        'This lead has no website URL to inspect. Pitch them a new website using the Branded Audit Report!'
+      );
+      return;
+    }
+    setTechAuditLoading(true);
+    setTechAuditError(null);
+    try {
+      const response = await runTechStackAudit(targetUrl);
+      if (response.ok && response.audit) {
+        setTechAudit(response.audit);
+      } else {
+        setTechAuditError(
+          response.error || 'Unable to complete live tech & pixel audit.'
+        );
+      }
+    } catch (err) {
+      setTechAuditError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to complete live tech & pixel audit.'
+      );
+    } finally {
+      setTechAuditLoading(false);
+    }
+  };
+
+  const handleVerifySingleEmail = async () => {
+    const target = recipientEmail.trim();
+    if (!target || !target.includes('@')) return;
+    setEmailVerifyLoading(true);
+    setEmailVerifyResult(null);
+    try {
+      const response = await verifyEmailsBatch([target], { priority: 'high' });
+      if (response.ok && response.results[0]) {
+        setEmailVerifyResult(response.results[0]);
+      } else {
+        setEmailVerifyResult({
+          email: target,
+          status: 'invalid',
+          hasMx: false,
+          mxHost: null,
+          isDisposable: false,
+          isRoleBased: false,
+          reason:
+            response.error ||
+            'Could not reach MX verifier. Sign in and retry.',
+        });
+      }
+    } catch {
+      setEmailVerifyResult({
+        email: target,
+        status: 'invalid',
+        hasMx: false,
+        mxHost: null,
+        isDisposable: false,
+        isRoleBased: false,
+        reason: 'Could not reach MX verifier. Sign in and retry.',
+      });
+    } finally {
+      setEmailVerifyLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (!lead) return;
@@ -199,12 +310,10 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
         if (!socials?.linkedin) socialMissing.push('LinkedIn');
       }
 
-      const idToken = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/ai/lead-summary', {
+      const res = await authorizedFetch('/api/ai/lead-summary', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
         },
         body: JSON.stringify({
           uid: userId,
@@ -221,6 +330,7 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
             ),
             hasOpeningHours: targetLead.hasOpeningHours,
             photosCount: targetLead.photosCount,
+            photosVerified: Boolean(targetLead.photosVerified),
             gmbStatusLabel: targetLead.gmbStatusLabel,
             gmbMissingChecks: targetLead.gmbMissingChecks,
             missingGaps: targetLead.gaps.map((g) => g.label),
@@ -406,12 +516,10 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
     setIsSendingEmail(true);
     setDispatchNotice(null);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/outreach/email', {
+      const res = await authorizedFetch('/api/outreach/email', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
         },
         body: JSON.stringify({
           uid: userId,
@@ -510,12 +618,10 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
     setIsSendingWa(true);
     setDispatchNotice(null);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/outreach/whatsapp', {
+      const res = await authorizedFetch('/api/outreach/whatsapp', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
         },
         body: JSON.stringify({
           uid: userId,
@@ -731,6 +837,117 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
             );
           })()}
 
+          {/* 1-Click Vine Sites Demo Website Builder Handoff */}
+          <div className="rounded-xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-white to-blue-50 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                <Wand2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span>Build Live Demo in Vine Sites</span>
+                {!lead.hasWebsite && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-100 text-indigo-800">
+                    Prime Pitch
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                Pre-fills name, category, address, phone, rating, hours &amp; socials directly in Vine Sites.
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <a
+                href={buildVineSitesHandoffUrl(lead, agency, tracker, {
+                  mode: 'chat',
+                  autoGenerate: true,
+                })}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 text-xs font-semibold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                Auto-Build Demo
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+              <a
+                href={buildVineSitesHandoffUrl(lead, agency, tracker, {
+                  mode: 'wizard',
+                  autoGenerate: false,
+                })}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open pre-filled 6-Step Wizard in Vine Sites without auto-generating"
+                className="px-2.5 py-1.5 text-xs font-semibold bg-white text-indigo-800 border border-indigo-200 rounded-lg hover:bg-indigo-50 transition-colors whitespace-nowrap"
+              >
+                Wizard
+              </a>
+            </div>
+          </div>
+
+          {/* Agency Growth Action Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => setReportModalOpen(true)}
+              className="px-3 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+              Audit Report PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleRunTechAudit()}
+              disabled={
+                techAuditLoading ||
+                (!lead.websiteUri && !lead.socialEnrichment?.discoveredWebsite)
+              }
+              title={
+                lead.websiteUri || lead.socialEnrichment?.discoveredWebsite
+                  ? 'Scan website SSL, speed, CMS, Meta Pixel, GA4 & ad trackers'
+                  : 'No website URL found to scan'
+              }
+              className="px-3 py-2 text-xs font-semibold bg-blue-50 text-blue-800 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-45 disabled:cursor-not-allowed transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              {techAuditLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Cpu className="w-3.5 h-3.5 shrink-0" />
+              )}
+              {techAuditLoading
+                ? 'Scanning Stack...'
+                : techAudit
+                  ? 'Re-Scan Tech/Pixels'
+                  : 'Tech & Pixel Audit'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!onEnrollSequence) return;
+                onEnrollSequence(
+                  lead,
+                  recipientEmail.trim(),
+                  channel === 'whatsapp' ? 'whatsapp' : 'email',
+                  tracker?.ownerName || lead.socialEnrichment?.ownerName || null
+                );
+              }}
+              className={`px-3 py-2 text-xs font-semibold rounded-lg border transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                isEnrolledInSequence
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-white text-slate-800 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {isEnrolledInSequence ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  In 3-Step Sequence
+                </>
+              ) : (
+                <>
+                  <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                  3-Step Follow-Up
+                </>
+              )}
+            </button>
+          </div>
+
           {/* Digital Presence & Google Business Profile Audit */}
           <section aria-labelledby="audit-heading">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -873,15 +1090,155 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                   <ImageIcon className="w-4 h-4 text-slate-400" />
                   Listing Photos
                 </span>
-                <span
-                  className={`font-mono text-xs tabular-nums ${
-                    lead.photosCount < 3 ? 'text-amber-700 font-medium' : 'text-slate-800'
-                  }`}
-                >
-                  {lead.photosCount} photo{lead.photosCount === 1 ? '' : 's'}
-                </span>
+                {lead.hasGmbProfile === false ? (
+                  <span className="text-xs text-slate-500">
+                    N/A (No GBP listing)
+                  </span>
+                ) : lead.photosCount > 0 ? (
+                  <span
+                    className={`font-mono text-xs tabular-nums ${
+                      lead.photosCount < 3
+                        ? 'text-amber-700 font-medium'
+                        : 'text-slate-800'
+                    }`}
+                  >
+                    {lead.photosCount >= 10
+                      ? `${lead.photosCount}+ photos`
+                      : `${lead.photosCount} photo${lead.photosCount === 1 ? '' : 's'}`}
+                  </span>
+                ) : lead.photosVerified ? (
+                  <span className="font-mono text-xs tabular-nums text-amber-700 font-medium">
+                    0 photos (verified on GBP)
+                  </span>
+                ) : (
+                  <span className="text-xs text-slate-500">
+                    Unverified — check Google Maps
+                  </span>
+                )}
               </div>
             </div>
+
+            {/* Live Tech-Stack, Speed & Ad-Pixel Audit Panel */}
+            {(techAuditLoading || techAuditError || techAudit) && (
+              <div className="mt-3 border border-blue-200 rounded-lg p-3.5 bg-blue-50/40 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                    <Cpu className="w-3.5 h-3.5 text-blue-600" />
+                    Live Tech Stack, Speed &amp; Ad-Pixel Audit
+                  </span>
+                  {techAudit && (
+                    <span className="text-[11px] font-mono text-slate-600">
+                      {techAudit.loadTimeMs}ms · {techAudit.speedTier.toUpperCase()}
+                    </span>
+                  )}
+                </div>
+
+                {techAuditLoading && (
+                  <div className="flex items-center gap-2 text-xs text-blue-700">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Inspecting SSL, response speed, CMS, Meta Pixel, GA4 &amp; ad scripts...
+                  </div>
+                )}
+
+                {techAuditError && (
+                  <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md px-2.5 py-2">
+                    {techAuditError}
+                  </div>
+                )}
+
+                {techAudit && (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-400">SSL / HTTPS</div>
+                        <div
+                          className={`font-semibold mt-0.5 ${
+                            techAudit.https ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {techAudit.https ? 'Secure' : 'Missing SSL'}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-400">Load Speed</div>
+                        <div
+                          className={`font-semibold mt-0.5 font-mono ${
+                            techAudit.speedTier === 'fast'
+                              ? 'text-emerald-700'
+                              : techAudit.speedTier === 'average'
+                                ? 'text-amber-700'
+                                : 'text-red-700'
+                          }`}
+                        >
+                          {techAudit.loadTimeMs}ms ({techAudit.speedTier})
+                        </div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-400">Mobile Ready</div>
+                        <div
+                          className={`font-semibold mt-0.5 ${
+                            techAudit.mobileViewport
+                              ? 'text-emerald-700'
+                              : 'text-red-700'
+                          }`}
+                        >
+                          {techAudit.mobileViewport ? 'Viewport OK' : 'Not Mobile'}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-400">CMS / Stack</div>
+                        <div className="font-semibold text-slate-800 mt-0.5 truncate">
+                          {techAudit.cms ||
+                            techAudit.technologies[0] ||
+                            'Custom HTML'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          { label: 'Meta Pixel', active: techAudit.pixels.metaPixel },
+                          { label: 'GA4', active: techAudit.pixels.googleAnalytics },
+                          { label: 'GTM', active: techAudit.pixels.googleTagManager },
+                          { label: 'Google Ads', active: techAudit.pixels.googleAds },
+                          { label: 'TikTok Pixel', active: techAudit.pixels.tiktokPixel },
+                          { label: 'Hotjar', active: techAudit.pixels.hotjar },
+                          { label: 'WhatsApp Chat', active: techAudit.pixels.whatsappWidget },
+                        ] as const
+                      ).map((px) => (
+                        <span
+                          key={px.label}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium border ${
+                            px.active
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-white text-slate-500 border-slate-200'
+                          }`}
+                        >
+                          {px.active ? '✓' : '✕'} {px.label}
+                        </span>
+                      ))}
+                    </div>
+
+                    {techAudit.pitchAngles.length > 0 && (
+                      <div className="bg-white border border-slate-200 rounded-md p-2.5 space-y-1">
+                        <div className="text-[11px] font-semibold text-slate-700">
+                          Ready-to-Use Pitch Angles:
+                        </div>
+                        {techAudit.pitchAngles.map((angle, idx) => (
+                          <div
+                            key={idx}
+                            className="text-[11px] text-slate-600 leading-relaxed"
+                          >
+                            • {angle}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Owner Email, Socials & Multi-Search-Engine Discovery */}
             <div className="mt-3 border border-slate-200 rounded-lg p-3.5 bg-white space-y-3">
@@ -1584,6 +1941,16 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                 </button>
               ))}
             </div>
+            {onToggleLeadTag && onCreateCustomTag && (
+              <div className="pt-2 border-t border-slate-100">
+                <LeadTagPicker
+                  leadTags={tracker?.tags ?? []}
+                  availableTags={availableTags}
+                  onToggleTag={(tag) => onToggleLeadTag(lead.id, tag)}
+                  onCreateTag={(tag) => onCreateCustomTag(lead.id, tag)}
+                />
+              </div>
+            )}
             <textarea
               rows={2}
               value={draftNotes}
@@ -1715,6 +2082,7 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                     onChange={(e) => {
                       const val = e.target.value;
                       setRecipientEmail(val);
+                      setEmailVerifyResult(null);
                       if (hasUnlimitedPlan) {
                         onUpdateTracker(lead.id, { customEmail: val });
                       }
@@ -1722,7 +2090,42 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                     placeholder="owner@business.com (auto-filled when website scanned)"
                     className="flex-1 h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   />
+                  <button
+                    type="button"
+                    onClick={() => void handleVerifySingleEmail()}
+                    disabled={emailVerifyLoading || !recipientEmail.includes('@')}
+                    title="Verify domain MX records and check for disposable or role inbox"
+                    className="h-9 px-2.5 text-xs font-semibold bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 disabled:opacity-45 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    {emailVerifyLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <MailCheck className="w-3.5 h-3.5 text-emerald-600" />
+                    )}
+                    Verify MX
+                  </button>
                 </div>
+                {emailVerifyResult && (
+                  <div
+                    className={`px-2.5 py-1.5 rounded-md text-[11px] flex items-center justify-between gap-2 border ${
+                      emailVerifyResult.status === 'valid'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : emailVerifyResult.status === 'risky'
+                          ? 'bg-amber-50 border-amber-200 text-amber-800'
+                          : 'bg-red-50 border-red-200 text-red-700'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      {emailVerifyResult.reason}
+                    </span>
+                    {emailVerifyResult.mxHost && (
+                      <span className="font-mono text-[10px] opacity-80 truncate max-w-[160px]">
+                        MX: {emailVerifyResult.mxHost}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <input
                   type="text"
                   value={customSubject}
@@ -1921,6 +2324,15 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
           )}
         </div>
       </aside>
+
+      <BrandedAuditReportModal
+        isOpen={reportModalOpen}
+        lead={lead}
+        agency={agency}
+        tracker={tracker}
+        techAudit={techAudit}
+        onClose={() => setReportModalOpen(false)}
+      />
     </div>
   );
 };

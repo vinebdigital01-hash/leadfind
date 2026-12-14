@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, Mail, MessageCircle, Settings2, X } from 'lucide-react';
+import { Lock, Mail, MessageCircle, Settings2, Wand2, X } from 'lucide-react';
 import {
   AgencyProfile,
   EmailProviderType,
   WhatsAppProviderType,
 } from '../types/lead';
 import { getEmailProviderShortLabel } from '../utils/leadAudit';
+import {
+  CUSTOM_DOMAIN_VINE_SITES_URL,
+  DEFAULT_VINE_SITES_URL,
+  getVineSitesBaseUrl,
+  setVineSitesBaseUrl,
+} from '../utils/vineSites';
 
 interface AgencySettingsModalProps {
   isOpen: boolean;
@@ -33,6 +39,9 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
   const [saveBlockedNotice, setSaveBlockedNotice] = useState<string | null>(
     null
   );
+  const [vineSitesUrl, setVineSitesUrl] = useState<string>(() =>
+    getVineSitesBaseUrl()
+  );
 
   useEffect(() => {
     setForm(agency);
@@ -42,6 +51,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
     if (isOpen) {
       setActiveTab(initialTab);
       setSaveBlockedNotice(null);
+      setVineSitesUrl(getVineSitesBaseUrl());
     }
   }, [isOpen, initialTab]);
 
@@ -86,6 +96,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
       whatsappWebhookUrl: (form.whatsappWebhookUrl || '').trim(),
       whatsappWebhookToken: (form.whatsappWebhookToken || '').trim(),
     });
+    setVineSitesBaseUrl(vineSitesUrl);
     onClose();
   };
 
@@ -222,6 +233,51 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                   className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                 />
               </div>
+
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-indigo-950 inline-flex items-center gap-1.5">
+                    <Wand2 className="w-3.5 h-3.5 text-indigo-600" />
+                    Connected Vine Sites Builder URL
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setVineSitesUrl(DEFAULT_VINE_SITES_URL)}
+                      className={`px-2 py-0.5 text-[10px] font-semibold rounded border cursor-pointer ${
+                        vineSitesUrl === DEFAULT_VINE_SITES_URL
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      AI Studio Live
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVineSitesUrl(CUSTOM_DOMAIN_VINE_SITES_URL)
+                      }
+                      className={`px-2 py-0.5 text-[10px] font-semibold rounded border cursor-pointer ${
+                        vineSitesUrl === CUSTOM_DOMAIN_VINE_SITES_URL
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      vineb.site
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="url"
+                  value={vineSitesUrl}
+                  onChange={(e) => setVineSitesUrl(e.target.value)}
+                  placeholder={DEFAULT_VINE_SITES_URL}
+                  className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-600/20 focus:border-indigo-600"
+                />
+                <p className="text-[11px] text-slate-500">
+                  Clicking &ldquo;Auto-Build Demo&rdquo; on any lead opens this URL with all 16 business details pre-filled. Switch to <span className="font-mono">vineb.site/onboarding</span> once your custom domain is live.
+                </p>
+              </div>
             </>
           )}
 
@@ -276,7 +332,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                           brevoApiKey: e.target.value,
                         }))
                       }
-                      placeholder="xkeysib-xxxxxxxxxxxxxxxxxxxxxxxx"
+                      placeholder="Enter your Brevo API key"
                       className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
                   </div>
@@ -359,7 +415,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                           smtp2goApiKey: e.target.value,
                         }))
                       }
-                      placeholder="api-xxxxxxxxxxxxxxxxxxxxxxxx"
+                      placeholder="Enter your SMTP2GO API key"
                       className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
                   </div>
@@ -381,7 +437,7 @@ export const AgencySettingsModal: React.FC<AgencySettingsModalProps> = ({
                           resendApiKey: e.target.value,
                         }))
                       }
-                      placeholder="re_xxxxxxxxxxxxxxxxxxxxxxxx"
+                      placeholder="Enter your Resend API key"
                       className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
                   </div>

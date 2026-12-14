@@ -294,14 +294,22 @@ function isGeminiQuotaError(err) {
   return msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota") || msg.includes("rate-limits");
 }
 function isPrivateOrLocalHostname(hostname) {
-  const lower = hostname.toLowerCase();
-  if (lower === "localhost" || lower === "127.0.0.1" || lower === "0.0.0.0" || lower === "::1" || lower.endsWith(".local") || lower.endsWith(".internal") || lower.endsWith(".localhost")) {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (clean === "localhost" || clean === "127.0.0.1" || clean === "0.0.0.0" || clean === "::1" || clean === "::" || clean === "metadata.google.internal" || clean.endsWith(".local") || clean.endsWith(".internal") || clean.endsWith(".localhost")) {
     return true;
   }
-  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (clean.includes(":")) {
+    if (clean.startsWith("::ffff:") || clean.startsWith("fe80:") || clean.startsWith("fc") || clean.startsWith("fd")) {
+      return true;
+    }
+  }
+  if (/^\d+$/.test(clean) || /^0x[0-9a-f]+$/i.test(clean)) {
+    return true;
+  }
+  const ipv4Match = clean.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
     const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
-    if (a === 10 || a === 127 || a === 0 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168) {
+    if (a === 10 || a === 127 || a === 0 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 100 && b >= 64 && b <= 127) {
       return true;
     }
   }
@@ -311,6 +319,9 @@ function validatePublicHttpUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
       return null;
     }
     if (isPrivateOrLocalHostname(parsed.hostname)) {
@@ -359,6 +370,41 @@ function scoreEmailLikelihood(email, ownerName) {
   }
   return score;
 }
+function scoreEmailQuality(email, domainHost) {
+  const [local = "", domain = ""] = email.toLowerCase().split("@");
+  let score = scoreEmailLikelihood(email);
+  if (domainHost) {
+    const cleanHost = domainHost.toLowerCase().replace(/^www\./, "");
+    if (domain === cleanHost || domain.endsWith(`.${cleanHost}`)) {
+      score += 25;
+    }
+  }
+  if (["info", "contact", "hello", "sales", "enquiry", "inquiry", "office"].includes(
+    local
+  )) {
+    score += 10;
+  }
+  if (["privacy", "legal", "dpo", "abuse", "postmaster", "webmaster", "security"].includes(
+    local
+  )) {
+    score -= 20;
+  }
+  return score;
+}
+function decodeCloudflareEmail(hex) {
+  const clean = hex.trim();
+  if (!/^[0-9a-fA-F]{6,}$/.test(clean) || clean.length % 2 !== 0) return null;
+  try {
+    const key = parseInt(clean.slice(0, 2), 16);
+    let out = "";
+    for (let i = 2; i < clean.length; i += 2) {
+      out += String.fromCharCode(parseInt(clean.slice(i, i + 2), 16) ^ key);
+    }
+    return out.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+}
 function extractSocialsAndEmail(text) {
   const socials = {
     instagram: null,
@@ -385,22 +431,46 @@ function extractSocialsAndEmail(text) {
     }
   }
   const emailSet = {};
-  const mailtoMatches = text.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi) ?? [];
+  const addEmailCandidate = (raw) => {
+    const cleaned = raw.replace(/^mailto:/i, "").split("?")[0].replace(/^[<("'`\s]+|[>)"'`.,;:\s]+$/g, "").toLowerCase().trim();
+    if (cleaned && /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,20}$/.test(cleaned) && !isNoiseEmail(cleaned)) {
+      emailSet[cleaned] = true;
+    }
+  };
+  const normalizedText = text.replace(/&#64;|&#x40;|%40/gi, "@").replace(/&#46;|&#x2e;/gi, ".").replace(/\\u0040/gi, "@");
+  const cfMatches = normalizedText.matchAll(
+    /(?:data-cfemail=["']([0-9a-fA-F]{6,})["']|\/cdn-cgi\/l\/email-protection#([0-9a-fA-F]{6,}))/gi
+  );
+  for (const m of cfMatches) {
+    const hex = m[1] || m[2];
+    if (hex) {
+      const decoded = decodeCloudflareEmail(hex);
+      if (decoded) addEmailCandidate(decoded);
+    }
+  }
+  const mailtoMatches = normalizedText.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi) ?? [];
   for (const m of mailtoMatches) {
-    const addr = m.replace(/^mailto:/i, "").toLowerCase().trim();
-    if (!isNoiseEmail(addr)) {
-      emailSet[addr] = true;
-    }
+    addEmailCandidate(m);
   }
-  const genericEmails = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
+  const ldEmailMatches = normalizedText.matchAll(/"email"\s*:\s*"([^"]{5,120})"/gi);
+  for (const m of ldEmailMatches) {
+    if (m[1]) addEmailCandidate(m[1]);
+  }
+  const genericEmails = normalizedText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
   for (const e of genericEmails) {
-    const lower = e.toLowerCase().trim();
-    if (!isNoiseEmail(lower)) {
-      emailSet[lower] = true;
+    addEmailCandidate(e);
+  }
+  const obfuscatedMatches = normalizedText.matchAll(
+    /\b([a-zA-Z0-9._%+-]{2,40})\s*(?:\[at\]|\(at\)|\sat\s)\s*([a-zA-Z0-9.-]{2,50})\s*(?:\[dot\]|\(dot\)|\sdot\s)\s*([a-zA-Z]{2,10})\b/gi
+  );
+  for (const m of obfuscatedMatches) {
+    if (m[1] && m[2] && m[3]) {
+      addEmailCandidate(`${m[1]}@${m[2]}.${m[3]}`);
     }
   }
+  const rankedEmails = Object.keys(emailSet).sort((a, b) => scoreEmailQuality(b) - scoreEmailQuality(a)).slice(0, 12);
   return {
-    emails: Object.keys(emailSet).slice(0, 12),
+    emails: rankedEmails,
     socials
   };
 }
@@ -469,7 +539,7 @@ function extractOwnerCandidateFromHtml(html) {
   }
   return { ownerName: null, ownerRole: null };
 }
-function discoverInternalContactUrls(baseUrl, html) {
+function discoverInternalContactUrls(baseUrl, html, maxLinks = 4) {
   const candidates = /* @__PURE__ */ new Set();
   const hrefRegex = /href=["']([^"']+)["']/gi;
   let match;
@@ -479,7 +549,7 @@ function discoverInternalContactUrls(baseUrl, html) {
       continue;
     }
     const lower = href.toLowerCase();
-    if (lower.includes("contact") || lower.includes("about") || lower.includes("team") || lower.includes("doctor") || lower.includes("founder")) {
+    if (lower.includes("contact") || lower.includes("about") || lower.includes("team") || lower.includes("doctor") || lower.includes("founder") || lower.includes("support") || lower.includes("reach") || lower.includes("connect") || lower.includes("impressum") || lower.includes("privacy")) {
       try {
         const resolved = new URL(href, baseUrl.origin);
         if (resolved.origin === baseUrl.origin && resolved.pathname !== baseUrl.pathname) {
@@ -488,31 +558,116 @@ function discoverInternalContactUrls(baseUrl, html) {
       } catch {
       }
     }
-    if (candidates.size >= 3) break;
+    if (candidates.size >= maxLinks) break;
   }
   if (candidates.size === 0) {
     ["/contact", "/contact-us", "/about"].forEach((p) => {
       candidates.add(new URL(p, baseUrl.origin).toString());
     });
   }
-  return Array.from(candidates).slice(0, 3);
+  return Array.from(candidates).slice(0, maxLinks);
+}
+async function scrapeEmailsForWebsiteUrl(rawUrl, options) {
+  const emptySocials = {
+    instagram: null,
+    facebook: null,
+    linkedin: null,
+    youtube: null,
+    x: null
+  };
+  const validUrl = validatePublicHttpUrl(rawUrl);
+  if (!validUrl) {
+    return { reachable: false, emails: [], socials: emptySocials, ownerName: null, ownerRole: null };
+  }
+  const timeoutMs = options?.timeoutMs ?? 3200;
+  const maxSubpages = options?.maxSubpages ?? 2;
+  const homeHtml = await fetchUrlWithTimeout(validUrl.toString(), timeoutMs);
+  if (!homeHtml) {
+    return { reachable: false, emails: [], socials: emptySocials, ownerName: null, ownerRole: null };
+  }
+  const emailSet = /* @__PURE__ */ new Set();
+  const homeExtracted = extractSocialsAndEmail(homeHtml);
+  homeExtracted.emails.forEach((e) => emailSet.add(e));
+  const socials = { ...homeExtracted.socials };
+  const homeOwner = extractOwnerCandidateFromHtml(homeHtml);
+  let ownerName = homeOwner.ownerName;
+  let ownerRole = homeOwner.ownerRole;
+  if (emailSet.size === 0 && maxSubpages > 0) {
+    const subUrls = discoverInternalContactUrls(validUrl, homeHtml, maxSubpages);
+    const subHtmls = await Promise.all(
+      subUrls.map((u) => fetchUrlWithTimeout(u, Math.min(timeoutMs, 2600)))
+    );
+    for (const html of subHtmls) {
+      if (!html) continue;
+      const subData = extractSocialsAndEmail(html);
+      subData.emails.forEach((e) => emailSet.add(e));
+      if (!socials.instagram && subData.socials.instagram) socials.instagram = subData.socials.instagram;
+      if (!socials.facebook && subData.socials.facebook) socials.facebook = subData.socials.facebook;
+      if (!socials.linkedin && subData.socials.linkedin) socials.linkedin = subData.socials.linkedin;
+      if (!socials.youtube && subData.socials.youtube) socials.youtube = subData.socials.youtube;
+      if (!socials.x && subData.socials.x) socials.x = subData.socials.x;
+      if (!ownerName) {
+        const subOwner = extractOwnerCandidateFromHtml(html);
+        if (subOwner.ownerName) {
+          ownerName = subOwner.ownerName;
+          ownerRole = subOwner.ownerRole;
+        }
+      }
+    }
+  }
+  const domainHost = validUrl.hostname.replace(/^www\./, "");
+  const emails = Array.from(emailSet).sort((a, b) => scoreEmailQuality(b, domainHost) - scoreEmailQuality(a, domainHost)).slice(0, 8);
+  return {
+    reachable: true,
+    emails,
+    socials,
+    ownerName,
+    ownerRole
+  };
+}
+async function runWithConcurrency(items, limit, worker) {
+  if (items.length === 0) return;
+  let idx = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      const current = items[idx++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
 }
 async function fetchUrlWithTimeout(url, timeoutMs = 4500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      method: "GET",
-      signal: controller.signal,
-      redirect: "follow",
-      headers: {
-        "User-Agent": BROWSER_UA,
-        Accept: "text/html,application/xhtml+xml,application/json",
-        "Accept-Language": "en-US,en;q=0.9"
+    let currentUrl = url;
+    for (let hop = 0; hop < 3; hop++) {
+      const valid = validatePublicHttpUrl(currentUrl);
+      if (!valid) return "";
+      const res = await fetch(valid.toString(), {
+        method: "GET",
+        signal: controller.signal,
+        redirect: "manual",
+        headers: {
+          "User-Agent": BROWSER_UA,
+          Accept: "text/html,application/xhtml+xml,application/json",
+          "Accept-Language": "en-US,en;q=0.9"
+        }
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        if (!location) return "";
+        try {
+          currentUrl = new URL(location, valid.origin).toString();
+          continue;
+        } catch {
+          return "";
+        }
       }
-    });
-    if (!res.ok) return "";
-    return (await res.text()).slice(0, 4e5);
+      if (!res.ok) return "";
+      return (await res.text()).slice(0, 4e5);
+    }
+    return "";
   } catch {
     return "";
   } finally {
@@ -1109,26 +1264,104 @@ var SUBSCRIPTIONS_FILE = path.join(DATA_DIR, "subscriptions.json");
 var PAYMENT_REQUESTS_FILE = path.join(DATA_DIR, "payment_requests.json");
 var SEARCH_RATE_LIMIT_FILE = path.join(DATA_DIR, "search_rate_limits.json");
 var FREE_DAILY_SEARCH_LIMIT = 3;
-var SEARCH_HOURLY_LIMIT = 10;
+var FREE_DAILY_IP_SEARCH_LIMIT = 9;
+var PAID_SEARCH_COOLDOWN_MS = 4 * 1e3;
+var PAID_SEARCH_PER_MINUTE_LIMIT = 6;
+var PAID_SEARCH_IP_PER_MINUTE_LIMIT = 10;
+var PAID_SEARCH_HOURLY_LIMIT = 30;
+var PAID_SEARCH_IP_HOURLY_LIMIT = 50;
+var PAID_SEARCH_DAILY_LIMIT = 100;
+var PAID_ENRICH_PER_MINUTE_LIMIT = 45;
+var PAID_ENRICH_HOURLY_LIMIT = 250;
+var PAID_ENRICH_IP_HOURLY_LIMIT = 350;
+var PAID_ENRICH_DAILY_LIMIT = 800;
+var PAID_AI_SUMMARY_PER_MINUTE_LIMIT = 8;
+var PAID_AI_SUMMARY_HOURLY_LIMIT = 50;
+var PAID_AI_SUMMARY_IP_HOURLY_LIMIT = 80;
+var PAID_AI_SUMMARY_DAILY_LIMIT = 150;
+var PAID_OUTREACH_PER_MINUTE_LIMIT = 12;
+var PAID_OUTREACH_HOURLY_LIMIT = 100;
+var PAID_OUTREACH_IP_HOURLY_LIMIT = 150;
+var PAID_OUTREACH_DAILY_LIMIT = 300;
+var MINUTE_MS = 60 * 1e3;
 var SEARCH_WINDOW_MS = 60 * 60 * 1e3;
 var DAY_MS = 24 * 60 * 60 * 1e3;
+var MIN_DAILY_RESET_INTERVAL_MS = 12 * 60 * 60 * 1e3;
 var memoryJsonStores = /* @__PURE__ */ new Map();
 var consumedSearchNonces = /* @__PURE__ */ new Set();
+var burstLimiterMap = /* @__PURE__ */ new Map();
+function checkBurstLimitWithRetry(key, maxRequests, windowMs) {
+  const now = Date.now();
+  const current = burstLimiterMap.get(key);
+  if (!current || now - current.windowStart >= windowMs) {
+    if (burstLimiterMap.size > 6e3) {
+      burstLimiterMap.clear();
+    }
+    burstLimiterMap.set(key, { windowStart: now, count: 1 });
+    return { allowed: true, retryAfterSeconds: 0, remaining: Math.max(0, maxRequests - 1) };
+  }
+  if (current.count >= maxRequests) {
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((current.windowStart + windowMs - now) / 1e3)
+    );
+    return { allowed: false, retryAfterSeconds, remaining: 0 };
+  }
+  current.count += 1;
+  return {
+    allowed: true,
+    retryAfterSeconds: 0,
+    remaining: Math.max(0, maxRequests - current.count)
+  };
+}
+function checkBurstLimit(key, maxRequests, windowMs) {
+  return checkBurstLimitWithRetry(key, maxRequests, windowMs).allowed;
+}
+function enforceMultiWindowLimit(checks) {
+  const now = Date.now();
+  for (const c of checks) {
+    const current = burstLimiterMap.get(c.key);
+    if (current && now - current.windowStart < c.windowMs && current.count >= c.max) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((current.windowStart + c.windowMs - now) / 1e3)
+      );
+      return { allowed: false, retryAfterSeconds, label: c.label };
+    }
+  }
+  for (const c of checks) {
+    checkBurstLimitWithRetry(c.key, c.max, c.windowMs);
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+function formatRetryWait(seconds) {
+  if (seconds <= 60) return `${Math.max(1, seconds)}s`;
+  const mins = Math.ceil(seconds / 60);
+  if (mins < 60) return `${mins} min`;
+  const hrs = Math.ceil(mins / 60);
+  return `${hrs} hr`;
+}
 var FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY || process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || "";
+var FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || "";
+var FIRESTORE_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID || "(default)";
 try {
   for (const baseDir of [process.cwd(), __dirname, path.resolve(__dirname, "..")]) {
     const fbCfgPath = path.resolve(baseDir, "firebase-applet-config.json");
     if (fs.existsSync(fbCfgPath)) {
       const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, "utf8"));
-      if (fbCfg?.apiKey) {
-        FIREBASE_WEB_API_KEY = fbCfg.apiKey;
-        break;
-      }
+      if (fbCfg?.apiKey) FIREBASE_WEB_API_KEY = fbCfg.apiKey;
+      if (fbCfg?.projectId) FIREBASE_PROJECT_ID = fbCfg.projectId;
+      if (fbCfg?.firestoreDatabaseId) FIRESTORE_DATABASE_ID = fbCfg.firestoreDatabaseId;
+      if (fbCfg?.apiKey) break;
     }
   }
 } catch {
 }
-var SEARCH_TOKEN_SECRET = process.env.SEARCH_TOKEN_SECRET?.trim() || process.env.RAZORPAY_KEY_SECRET?.trim() || process.env.GEMINI_API_KEY?.trim() || FIREBASE_WEB_API_KEY || "leadfind-internal-token-secret";
+var FIRESTORE_DOC_ROOT = FIREBASE_PROJECT_ID && FIRESTORE_DATABASE_ID ? `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents` : "";
+var FIRESTORE_REST_BASE = FIRESTORE_DOC_ROOT ? `https://firestore.googleapis.com/v1/${FIRESTORE_DOC_ROOT}` : "";
+var SEARCH_TOKEN_SECRET = crypto.createHash("sha256").update(
+  `${process.env.SEARCH_TOKEN_SECRET?.trim() || process.env.RAZORPAY_KEY_SECRET?.trim() || process.env.GEMINI_API_KEY?.trim() || FIREBASE_WEB_API_KEY || "leadfind-internal-fallback"}:leadfind-hmac-v2`
+).digest("hex");
 var ADMIN_EMAIL = "vinebdigital01@gmail.com";
 function isAdminEmail(email) {
   if (!email) return false;
@@ -1150,11 +1383,15 @@ async function verifyFirebaseBearerToken(req) {
     if (!r.ok) return null;
     const data = await r.json();
     const u = data.users?.[0];
-    if (!u?.localId) return null;
+    if (!u?.localId || u.disabled || !u.emailVerified) return null;
+    const rawEmail = (u.email || "").trim();
     return {
       uid: u.localId,
-      email: (u.email || "").trim().toLowerCase(),
-      emailVerified: Boolean(u.emailVerified)
+      email: rawEmail.toLowerCase(),
+      rawEmail,
+      displayName: typeof u.displayName === "string" ? u.displayName.trim() : void 0,
+      emailVerified: Boolean(u.emailVerified),
+      idToken: token
     };
   } catch {
     return null;
@@ -1202,6 +1439,95 @@ function readPaymentRequests() {
 function writePaymentRequests(store) {
   writeJsonStore(PAYMENT_REQUESTS_FILE, store);
 }
+function decodeFsField(val) {
+  if (!val || typeof val !== "object") return void 0;
+  if ("stringValue" in val) return val.stringValue;
+  if ("timestampValue" in val) return val.timestampValue;
+  if ("integerValue" in val) return Number(val.integerValue);
+  if ("doubleValue" in val) return Number(val.doubleValue);
+  if ("booleanValue" in val) return val.booleanValue;
+  if ("nullValue" in val) return null;
+  return void 0;
+}
+function decodeFsDocToMap(doc) {
+  const out = {};
+  if (!doc.fields) return out;
+  for (const [k, v] of Object.entries(doc.fields)) {
+    out[k] = decodeFsField(v);
+  }
+  return out;
+}
+function formatFsErrorText(raw) {
+  return raw.replace(/\s+/g, " ").trim().slice(0, 400);
+}
+async function fsFetch(url, idToken, init = {}) {
+  const headers = {
+    Authorization: `Bearer ${idToken}`
+  };
+  if (init.body !== void 0) {
+    headers["Content-Type"] = "application/json";
+  }
+  return fetch(url, {
+    ...init,
+    headers: {
+      ...headers,
+      ...init.headers || {}
+    }
+  });
+}
+function parseSubscriptionFromFsDoc(doc) {
+  const m = decodeFsDocToMap(doc);
+  const uid = typeof m.uid === "string" ? m.uid.trim() : "";
+  const plan = m.plan;
+  const verifiedBy = m.verifiedBy;
+  const expiresAt = typeof m.expiresAt === "string" ? m.expiresAt : "";
+  if (!uid || plan !== "weekly_99" && plan !== "monthly_199" || verifiedBy !== "razorpay_api" && verifiedBy !== "admin_utr_approved" || !expiresAt) {
+    return null;
+  }
+  const amountInr = typeof m.amountInr === "number" && (m.amountInr === 99 || m.amountInr === 199) ? m.amountInr : plan === "weekly_99" ? 99 : 199;
+  return {
+    uid,
+    email: typeof m.email === "string" ? m.email : "",
+    plan,
+    amountInr,
+    paymentRef: typeof m.paymentRef === "string" ? m.paymentRef : "",
+    verifiedBy,
+    activatedAt: typeof m.activatedAt === "string" ? m.activatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+    expiresAt,
+    updatedAt: typeof m.updatedAt === "string" ? m.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function parsePaymentRequestFromFsDoc(doc) {
+  const m = decodeFsDocToMap(doc);
+  const utr = typeof m.utr === "string" ? m.utr.trim() : "";
+  const uid = typeof m.uid === "string" ? m.uid.trim() : "";
+  const plan = m.plan;
+  const status = m.status;
+  if (!utr || !uid || plan !== "weekly_99" && plan !== "monthly_199" || status !== "pending" && status !== "approved" && status !== "rejected") {
+    return null;
+  }
+  const amountInr = typeof m.amountInr === "number" && (m.amountInr === 99 || m.amountInr === 199) ? m.amountInr : plan === "weekly_99" ? 99 : 199;
+  return {
+    utr,
+    uid,
+    email: typeof m.email === "string" ? m.email : "",
+    plan,
+    amountInr,
+    status,
+    note: typeof m.note === "string" ? m.note : void 0,
+    submittedAt: typeof m.submittedAt === "string" ? m.submittedAt : (/* @__PURE__ */ new Date()).toISOString(),
+    reviewedAt: typeof m.reviewedAt === "string" ? m.reviewedAt : void 0,
+    reviewedBy: typeof m.reviewedBy === "string" ? m.reviewedBy : void 0
+  };
+}
+function isValidUnexpiredSubscription(record) {
+  if (!record) return false;
+  if (record.plan !== "weekly_99" && record.plan !== "monthly_199" || !record.expiresAt || record.verifiedBy !== "razorpay_api" && record.verifiedBy !== "admin_utr_approved") {
+    return false;
+  }
+  const expiresMs = new Date(record.expiresAt).getTime();
+  return Number.isFinite(expiresMs) && expiresMs > Date.now();
+}
 function getActiveSubscription(uid) {
   if (!uid || typeof uid !== "string") return null;
   const cleanUid = uid.trim();
@@ -1209,16 +1535,7 @@ function getActiveSubscription(uid) {
   const store = readSubscriptions();
   const record = store[cleanUid];
   if (!record) return null;
-  if (record.plan !== "weekly_99" && record.plan !== "monthly_199" || !record.expiresAt || record.verifiedBy !== "razorpay_api" && record.verifiedBy !== "admin_utr_approved") {
-    delete store[cleanUid];
-    try {
-      writeSubscriptions(store);
-    } catch {
-    }
-    return null;
-  }
-  const expiresMs = new Date(record.expiresAt).getTime();
-  if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+  if (!isValidUnexpiredSubscription(record)) {
     delete store[cleanUid];
     try {
       writeSubscriptions(store);
@@ -1227,6 +1544,596 @@ function getActiveSubscription(uid) {
     return null;
   }
   return record;
+}
+async function getActiveSubscriptionAsync(uid, idToken) {
+  if (!uid || typeof uid !== "string") return null;
+  const cleanUid = uid.trim();
+  if (!cleanUid) return null;
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(
+        `${FIRESTORE_REST_BASE}/subscriptions/${encodeURIComponent(cleanUid)}`,
+        idToken
+      );
+      if (r.ok) {
+        const doc = await r.json();
+        const parsed = parseSubscriptionFromFsDoc(doc);
+        if (isValidUnexpiredSubscription(parsed)) {
+          const store = readSubscriptions();
+          store[cleanUid] = parsed;
+          writeSubscriptions(store);
+          return parsed;
+        }
+        return null;
+      }
+      if (r.status === 404) {
+        const store = readSubscriptions();
+        const localRec = store[cleanUid];
+        if (localRec && localRec.verifiedBy === "razorpay_api" && isValidUnexpiredSubscription(localRec)) {
+          return localRec;
+        }
+        if (localRec) {
+          delete store[cleanUid];
+          writeSubscriptions(store);
+        }
+        return null;
+      }
+    } catch {
+    }
+  }
+  return getActiveSubscription(cleanUid);
+}
+async function saveSubscriptionToFirestore(record, idToken) {
+  if (!FIRESTORE_REST_BASE || !idToken) {
+    return { ok: false, error: "Firestore database configuration is missing on server." };
+  }
+  try {
+    const r = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
+      method: "POST",
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: `${FIRESTORE_DOC_ROOT}/subscriptions/${record.uid}`,
+              fields: {
+                uid: { stringValue: record.uid },
+                email: { stringValue: record.email },
+                plan: { stringValue: record.plan },
+                amountInr: { integerValue: String(record.amountInr) },
+                paymentRef: { stringValue: record.paymentRef },
+                verifiedBy: { stringValue: record.verifiedBy },
+                activatedAt: { stringValue: record.activatedAt },
+                expiresAt: { stringValue: record.expiresAt }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+            ]
+          }
+        ]
+      })
+    });
+    if (!r.ok) {
+      const errText = await r.text().catch(() => "");
+      console.error(
+        `[Firestore] saveSubscriptionToFirestore failed (${r.status}): ${formatFsErrorText(errText)}`
+      );
+      return { ok: false, error: `Firestore rejected subscription write (${r.status}).` };
+    }
+    const store = readSubscriptions();
+    store[record.uid] = record;
+    writeSubscriptions(store);
+    return { ok: true };
+  } catch (err) {
+    console.error("[Firestore] saveSubscriptionToFirestore error:", err);
+    return { ok: false, error: err instanceof Error ? err.message : "Network error saving subscription." };
+  }
+}
+async function deleteSubscriptionFromFirestore(uid, idToken) {
+  const store = readSubscriptions();
+  if (store[uid]) {
+    delete store[uid];
+    writeSubscriptions(store);
+  }
+  if (!FIRESTORE_REST_BASE || !idToken) return;
+  try {
+    await fsFetch(
+      `${FIRESTORE_REST_BASE}/subscriptions/${encodeURIComponent(uid)}`,
+      idToken,
+      { method: "DELETE" }
+    );
+  } catch {
+  }
+}
+async function listActiveSubscriptionsAsync(idToken) {
+  const merged = /* @__PURE__ */ new Map();
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}:runQuery`, idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: "subscriptions" }],
+            limit: 200
+          }
+        })
+      });
+      if (r.ok) {
+        const rows = await r.json();
+        for (const row of rows) {
+          if (!row.document) continue;
+          const parsed = parseSubscriptionFromFsDoc(row.document);
+          if (isValidUnexpiredSubscription(parsed)) {
+            merged.set(parsed.uid, parsed);
+          }
+        }
+        return Array.from(merged.values());
+      }
+      const errText = await r.text().catch(() => "");
+      console.error(
+        `[Firestore] listActiveSubscriptionsAsync failed (${r.status}): ${formatFsErrorText(errText)}`
+      );
+    } catch (err) {
+      console.error("[Firestore] listActiveSubscriptionsAsync error:", err);
+    }
+  }
+  for (const sub of Object.values(readSubscriptions())) {
+    if (isValidUnexpiredSubscription(sub)) {
+      merged.set(sub.uid, sub);
+    }
+  }
+  return Array.from(merged.values());
+}
+async function getPaymentRequestAsync(utr, idToken) {
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(
+        `${FIRESTORE_REST_BASE}/payment_requests/${encodeURIComponent(utr)}`,
+        idToken
+      );
+      if (r.ok) {
+        const doc = await r.json();
+        return parsePaymentRequestFromFsDoc(doc);
+      }
+      if (r.status === 404) {
+        return null;
+      }
+    } catch {
+    }
+  }
+  return readPaymentRequests()[utr] ?? null;
+}
+async function listPaymentRequestsAsync(idToken) {
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}:runQuery`, idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: "payment_requests" }],
+            limit: 200
+          }
+        })
+      });
+      if (r.ok) {
+        const rows = await r.json();
+        const parsed = rows.map((row) => row.document ? parsePaymentRequestFromFsDoc(row.document) : null).filter((row) => row !== null);
+        parsed.sort(
+          (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+        );
+        return parsed;
+      }
+      const errText = await r.text().catch(() => "");
+      console.error(
+        `[Firestore] listPaymentRequestsAsync failed (${r.status}): ${formatFsErrorText(errText)}`
+      );
+    } catch (err) {
+      console.error("[Firestore] listPaymentRequestsAsync error:", err);
+    }
+  }
+  return Object.values(readPaymentRequests()).sort(
+    (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+  );
+}
+async function listUserPaymentRequestsAsync(uid, idToken) {
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}:runQuery`, idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: "payment_requests" }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: "uid" },
+                op: "EQUAL",
+                value: { stringValue: uid }
+              }
+            },
+            limit: 50
+          }
+        })
+      });
+      if (r.ok) {
+        const rows = await r.json();
+        const parsed = rows.map((row) => row.document ? parsePaymentRequestFromFsDoc(row.document) : null).filter((item) => item !== null);
+        parsed.sort(
+          (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+        );
+        return parsed;
+      }
+    } catch {
+    }
+  }
+  const local = Object.values(readPaymentRequests()).filter((r) => r.uid === uid);
+  local.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+  return local;
+}
+async function createPaymentRequestInFirestore(entry, idToken) {
+  if (FIRESTORE_REST_BASE && idToken) {
+    try {
+      const r = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/payment_requests/${entry.utr}`,
+                fields: {
+                  utr: { stringValue: entry.utr },
+                  uid: { stringValue: entry.uid },
+                  email: { stringValue: entry.email },
+                  plan: { stringValue: entry.plan },
+                  amountInr: { integerValue: String(entry.amountInr) },
+                  status: { stringValue: "pending" }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "submittedAt", setToServerValue: "REQUEST_TIME" },
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        })
+      });
+      if (r.status === 409) {
+        return { ok: false, alreadyExists: true };
+      }
+      if (!r.ok) {
+        const errText = await r.text().catch(() => "");
+        if (errText.includes("ALREADY_EXISTS") || errText.includes("FAILED_PRECONDITION")) {
+          return { ok: false, alreadyExists: true };
+        }
+        return { ok: false };
+      }
+    } catch {
+      return { ok: false };
+    }
+  }
+  const requests = readPaymentRequests();
+  if (requests[entry.utr]) {
+    return { ok: false, alreadyExists: true };
+  }
+  requests[entry.utr] = entry;
+  writePaymentRequests(requests);
+  return { ok: true };
+}
+async function updatePaymentRequestStatusInFirestore(utr, patch, idToken, fallbackEntry) {
+  const requests = readPaymentRequests();
+  if (requests[utr]) {
+    requests[utr] = {
+      ...requests[utr],
+      status: patch.status,
+      reviewedAt: patch.reviewedAt,
+      reviewedBy: patch.reviewedBy,
+      ...patch.note !== void 0 ? { note: patch.note } : {}
+    };
+    writePaymentRequests(requests);
+  }
+  if (!FIRESTORE_REST_BASE || !idToken) return false;
+  const fieldPaths = ["status", "reviewedAt", "reviewedBy"];
+  const fields = {
+    status: { stringValue: patch.status },
+    reviewedAt: { stringValue: patch.reviewedAt },
+    reviewedBy: { stringValue: patch.reviewedBy }
+  };
+  if (patch.note !== void 0) {
+    fieldPaths.push("note");
+    fields.note = { stringValue: patch.note };
+  }
+  try {
+    const r = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
+      method: "POST",
+      body: JSON.stringify({
+        writes: [
+          {
+            currentDocument: { exists: true },
+            updateMask: { fieldPaths },
+            update: {
+              name: `${FIRESTORE_DOC_ROOT}/payment_requests/${utr}`,
+              fields
+            },
+            updateTransforms: [
+              { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+            ]
+          }
+        ]
+      })
+    });
+    if (r.ok) return true;
+    const errText = await r.text().catch(() => "");
+    if ((r.status === 404 || r.status === 400) && fallbackEntry) {
+      const submittedIso = Number.isFinite(new Date(fallbackEntry.submittedAt).getTime()) ? new Date(fallbackEntry.submittedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+      const createRes = await fsFetch(`${FIRESTORE_REST_BASE}:commit`, idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/payment_requests/${utr}`,
+                fields: {
+                  utr: { stringValue: fallbackEntry.utr },
+                  uid: { stringValue: fallbackEntry.uid },
+                  email: { stringValue: fallbackEntry.email },
+                  plan: { stringValue: fallbackEntry.plan },
+                  amountInr: { integerValue: String(fallbackEntry.amountInr) },
+                  status: { stringValue: patch.status },
+                  submittedAt: { timestampValue: submittedIso },
+                  reviewedAt: { stringValue: patch.reviewedAt },
+                  reviewedBy: { stringValue: patch.reviewedBy },
+                  ...patch.note !== void 0 ? { note: { stringValue: patch.note } } : {}
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        })
+      });
+      if (createRes.ok) return true;
+      const createErr = await createRes.text().catch(() => "");
+      console.error(
+        `[Firestore] updatePaymentRequestStatusInFirestore fallback create failed (${createRes.status}): ${formatFsErrorText(createErr)}`
+      );
+      return false;
+    }
+    console.error(
+      `[Firestore] updatePaymentRequestStatusInFirestore failed (${r.status}): ${formatFsErrorText(errText)}`
+    );
+    return false;
+  } catch (err) {
+    console.error("[Firestore] updatePaymentRequestStatusInFirestore error:", err);
+    return false;
+  }
+}
+async function getUserQuotaFromFirestore(uid, idToken) {
+  if (!FIRESTORE_REST_BASE || !idToken || !uid) return null;
+  try {
+    const r = await fsFetch(
+      `${FIRESTORE_REST_BASE}/users/${encodeURIComponent(uid)}`,
+      idToken
+    );
+    if (r.status === 404) {
+      return {
+        exists: false,
+        freeSearchesUsed: 0,
+        freeQuotaResetAtMs: null,
+        paidSearchesUsed: 0,
+        paidQuotaResetAtMs: null
+      };
+    }
+    if (!r.ok) return null;
+    const doc = await r.json();
+    const m = decodeFsDocToMap(doc);
+    const usedRaw = typeof m.freeSearchesUsed === "number" ? Math.floor(m.freeSearchesUsed) : 0;
+    const resetStr = typeof m.freeQuotaResetAt === "string" ? m.freeQuotaResetAt : "";
+    const resetMs = resetStr ? Date.parse(resetStr) : Number.NaN;
+    const paidUsedRaw = typeof m.paidSearchesUsed === "number" ? Math.floor(m.paidSearchesUsed) : 0;
+    const paidResetStr = typeof m.paidQuotaResetAt === "string" ? m.paidQuotaResetAt : "";
+    const paidResetMs = paidResetStr ? Date.parse(paidResetStr) : Number.NaN;
+    return {
+      exists: true,
+      freeSearchesUsed: Math.max(0, Math.min(FREE_DAILY_SEARCH_LIMIT, usedRaw)),
+      freeQuotaResetAtMs: Number.isFinite(resetMs) ? resetMs : null,
+      paidSearchesUsed: Math.max(0, Math.min(PAID_SEARCH_DAILY_LIMIT, paidUsedRaw)),
+      paidQuotaResetAtMs: Number.isFinite(paidResetMs) ? paidResetMs : null
+    };
+  } catch {
+    return null;
+  }
+}
+async function syncUserQuotaToFirestore(params) {
+  if (!FIRESTORE_REST_BASE || !params.idToken || !params.uid) return;
+  const clampedUsed = Math.max(0, Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(params.freeSearchesUsed)));
+  const resetIso = new Date(
+    Math.max(Date.now() + 60 * 1e3, params.nextResetAtMs)
+  ).toISOString();
+  try {
+    if (!params.fsState || !params.fsState.exists) {
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  uid: { stringValue: params.uid },
+                  email: { stringValue: params.email },
+                  displayName: { stringValue: (params.displayName || "Agency User").slice(0, 120) },
+                  freeSearchesUsed: { integerValue: String(Math.min(1, clampedUsed)) },
+                  freeQuotaResetAt: { timestampValue: resetIso },
+                  plan: { stringValue: "free" },
+                  planExpiresAt: { nullValue: null },
+                  lastPaymentRef: { nullValue: null }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        })
+      });
+      return;
+    }
+    const now = Date.now();
+    const isExpiredReset = params.fsState.freeQuotaResetAtMs !== null && params.fsState.freeQuotaResetAtMs <= now;
+    if (isExpiredReset) {
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: { fieldPaths: ["freeSearchesUsed", "freeQuotaResetAt"] },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  freeSearchesUsed: { integerValue: String(Math.min(1, clampedUsed)) },
+                  freeQuotaResetAt: { timestampValue: resetIso }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        })
+      });
+      return;
+    }
+    if (clampedUsed > params.fsState.freeSearchesUsed && params.fsState.freeSearchesUsed < FREE_DAILY_SEARCH_LIMIT) {
+      const nextValue = params.fsState.freeSearchesUsed + 1;
+      const keepExistingFutureReset = params.fsState.freeQuotaResetAtMs !== null && params.fsState.freeQuotaResetAtMs > now + 5e3;
+      const effectiveResetIso = keepExistingFutureReset ? new Date(params.fsState.freeQuotaResetAtMs).toISOString() : resetIso;
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: { fieldPaths: ["freeSearchesUsed", "freeQuotaResetAt"] },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  freeSearchesUsed: { integerValue: String(nextValue) },
+                  freeQuotaResetAt: { timestampValue: effectiveResetIso }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        })
+      });
+    }
+  } catch (err) {
+    console.warn("[Firestore] syncUserQuotaToFirestore warning:", err);
+  }
+}
+async function syncUserPaidQuotaToFirestore(params) {
+  if (!FIRESTORE_REST_BASE || !params.idToken || !params.uid) return;
+  const clampedUsed = Math.max(
+    0,
+    Math.min(PAID_SEARCH_DAILY_LIMIT, Math.floor(params.paidSearchesUsed))
+  );
+  const resetIso = new Date(
+    Math.max(Date.now() + 60 * 1e3, params.nextResetAtMs)
+  ).toISOString();
+  try {
+    if (!params.fsState || !params.fsState.exists) {
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  uid: { stringValue: params.uid },
+                  email: { stringValue: params.email },
+                  displayName: { stringValue: (params.displayName || "Agency User").slice(0, 120) },
+                  freeSearchesUsed: { integerValue: "0" },
+                  paidSearchesUsed: { integerValue: String(Math.min(1, clampedUsed)) },
+                  paidQuotaResetAt: { timestampValue: resetIso },
+                  plan: { stringValue: "free" },
+                  planExpiresAt: { nullValue: null },
+                  lastPaymentRef: { nullValue: null }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        })
+      });
+      return;
+    }
+    const now = Date.now();
+    const isExpiredReset = params.fsState.paidQuotaResetAtMs !== null && params.fsState.paidQuotaResetAtMs <= now;
+    if (isExpiredReset) {
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: { fieldPaths: ["paidSearchesUsed", "paidQuotaResetAt"] },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  paidSearchesUsed: { integerValue: String(Math.min(1, clampedUsed)) },
+                  paidQuotaResetAt: { timestampValue: resetIso }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        })
+      });
+      return;
+    }
+    if (clampedUsed > params.fsState.paidSearchesUsed && params.fsState.paidSearchesUsed < PAID_SEARCH_DAILY_LIMIT) {
+      const nextValue = params.fsState.paidSearchesUsed + 1;
+      const keepExistingFutureReset = params.fsState.paidQuotaResetAtMs !== null && params.fsState.paidQuotaResetAtMs > now + 5e3;
+      const effectiveResetIso = keepExistingFutureReset ? new Date(params.fsState.paidQuotaResetAtMs).toISOString() : resetIso;
+      await fsFetch(`${FIRESTORE_REST_BASE}:commit`, params.idToken, {
+        method: "POST",
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: { fieldPaths: ["paidSearchesUsed", "paidQuotaResetAt"] },
+              update: {
+                name: `${FIRESTORE_DOC_ROOT}/users/${params.uid}`,
+                fields: {
+                  paidSearchesUsed: { integerValue: String(nextValue) },
+                  paidQuotaResetAt: { timestampValue: effectiveResetIso }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        })
+      });
+    }
+  } catch (err) {
+    console.warn("[Firestore] syncUserPaidQuotaToFirestore warning:", err);
+  }
 }
 function isValidUpiUtr(rawRef) {
   const normalized = rawRef.trim().replace(/\s+/g, "");
@@ -1245,12 +2152,6 @@ function isValidUpiUtr(rawRef) {
     };
   }
   return { valid: true, normalized };
-}
-function getLatestRequestForUid(uid) {
-  const all = Object.values(readPaymentRequests()).filter((r) => r.uid === uid);
-  if (all.length === 0) return null;
-  all.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
-  return all[0];
 }
 var CURRENT_FREE_RESET_VERSION = 2;
 function readSearchRateLimits() {
@@ -1327,64 +2228,167 @@ function syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now = Date.now()) 
       lastResetAtMs: now,
       nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
       hourlyTimestamps: validHourly,
-      resetVersion: CURRENT_FREE_RESET_VERSION
+      resetVersion: CURRENT_FREE_RESET_VERSION,
+      lockedTzOffsetMinutes: tzOffsetMinutes
     };
     changed = true;
   } else if (raw && typeof raw === "object" && typeof raw.nextResetAtMs === "number" && Number.isFinite(raw.nextResetAtMs)) {
     const rawDaily = typeof raw.dailyCount === "number" && raw.dailyCount >= 0 ? Math.floor(raw.dailyCount) : 0;
     const rawVersion = typeof raw.resetVersion === "number" ? raw.resetVersion : 1;
+    const lockedTz = typeof raw.lockedTzOffsetMinutes === "number" ? raw.lockedTzOffsetMinutes : tzOffsetMinutes;
     if (rawVersion < CURRENT_FREE_RESET_VERSION && rawDaily >= FREE_DAILY_SEARCH_LIMIT) {
       record = {
         dailyCount: 0,
         lastResetAtMs: now,
-        nextResetAtMs: raw.nextResetAtMs > now ? raw.nextResetAtMs : computeNextMidnightMs(now, tzOffsetMinutes),
+        nextResetAtMs: raw.nextResetAtMs > now ? raw.nextResetAtMs : computeNextMidnightMs(now, lockedTz),
         hourlyTimestamps: [],
-        resetVersion: CURRENT_FREE_RESET_VERSION
+        resetVersion: CURRENT_FREE_RESET_VERSION,
+        lockedTzOffsetMinutes: lockedTz
       };
       changed = true;
     } else {
       record = {
         dailyCount: rawDaily,
+        paidDailyCount: typeof raw.paidDailyCount === "number" && raw.paidDailyCount >= 0 ? Math.floor(raw.paidDailyCount) : 0,
         lastResetAtMs: typeof raw.lastResetAtMs === "number" && Number.isFinite(raw.lastResetAtMs) ? raw.lastResetAtMs : now,
         nextResetAtMs: raw.nextResetAtMs,
+        paidNextResetAtMs: typeof raw.paidNextResetAtMs === "number" && Number.isFinite(raw.paidNextResetAtMs) ? raw.paidNextResetAtMs : raw.nextResetAtMs,
         hourlyTimestamps: Array.isArray(raw.hourlyTimestamps) ? raw.hourlyTimestamps.filter(
           (ts) => typeof ts === "number" && ts <= now + 1e3
         ) : [],
         resetVersion: CURRENT_FREE_RESET_VERSION,
-        lastSearchAtMs: typeof raw.lastSearchAtMs === "number" && Number.isFinite(raw.lastSearchAtMs) ? raw.lastSearchAtMs : void 0
+        lastSearchAtMs: typeof raw.lastSearchAtMs === "number" && Number.isFinite(raw.lastSearchAtMs) ? raw.lastSearchAtMs : void 0,
+        lockedTzOffsetMinutes: lockedTz
       };
       if (rawVersion < CURRENT_FREE_RESET_VERSION) {
         changed = true;
       }
     }
   } else {
+    const initialNextMidnight = computeNextMidnightMs(now, tzOffsetMinutes);
     record = {
       dailyCount: 0,
+      paidDailyCount: 0,
       lastResetAtMs: now,
-      nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+      nextResetAtMs: initialNextMidnight,
+      paidNextResetAtMs: initialNextMidnight,
       hourlyTimestamps: [],
-      resetVersion: CURRENT_FREE_RESET_VERSION
+      resetVersion: CURRENT_FREE_RESET_VERSION,
+      lockedTzOffsetMinutes: tzOffsetMinutes
     };
     changed = true;
   }
   if (now >= record.nextResetAtMs) {
+    const effectiveTz = record.dailyCount === 0 ? tzOffsetMinutes : record.lockedTzOffsetMinutes ?? tzOffsetMinutes;
+    const rolledResetAtMs = Math.max(
+      now + MIN_DAILY_RESET_INTERVAL_MS,
+      computeNextMidnightMs(now, effectiveTz)
+    );
     record = {
+      ...record,
       dailyCount: 0,
+      paidDailyCount: typeof record.paidNextResetAtMs === "number" && now < record.paidNextResetAtMs ? record.paidDailyCount ?? 0 : 0,
       lastResetAtMs: now,
-      nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
-      hourlyTimestamps: [],
-      resetVersion: CURRENT_FREE_RESET_VERSION
+      nextResetAtMs: rolledResetAtMs,
+      paidNextResetAtMs: typeof record.paidNextResetAtMs === "number" && now < record.paidNextResetAtMs ? record.paidNextResetAtMs : rolledResetAtMs,
+      hourlyTimestamps: record.hourlyTimestamps.filter(
+        (ts) => ts > now - SEARCH_WINDOW_MS && ts <= now + 1e3
+      ),
+      resetVersion: CURRENT_FREE_RESET_VERSION,
+      lockedTzOffsetMinutes: effectiveTz
     };
+    changed = true;
+  }
+  if (typeof record.paidNextResetAtMs === "number" && now >= record.paidNextResetAtMs) {
+    const effectiveTz = record.lockedTzOffsetMinutes ?? tzOffsetMinutes;
+    record.paidDailyCount = 0;
+    record.paidNextResetAtMs = Math.max(
+      now + MIN_DAILY_RESET_INTERVAL_MS,
+      computeNextMidnightMs(now, effectiveTz)
+    );
     changed = true;
   }
   store[rateKey] = record;
   return { record, changed };
 }
-function getSearchQuotaState(rateKey, isPaid, tzOffsetMinutes) {
+function parseCookies(req) {
+  const header = req.headers.cookie || "";
+  const out = {};
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+function readSignedQuotaCookie(req, uid) {
+  try {
+    const raw = parseCookies(req).lf_q;
+    if (!raw) return null;
+    const dot = raw.lastIndexOf(".");
+    if (dot <= 0) return null;
+    const b64 = raw.slice(0, dot);
+    const sig = raw.slice(dot + 1);
+    const expectedSig = crypto.createHmac("sha256", SEARCH_TOKEN_SECRET).update(b64).digest("hex").slice(0, 24);
+    if (sig.length !== expectedSig.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(b64, "base64url").toString("utf8"));
+    const now = Date.now();
+    const freeValid = typeof parsed?.nextResetAtMs === "number" && now < parsed.nextResetAtMs;
+    const paidValid = typeof parsed?.paidNextResetAtMs === "number" && now < parsed.paidNextResetAtMs;
+    if (!parsed || parsed.uid !== uid || typeof parsed.dailyCount !== "number" || !freeValid && !paidValid) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+function setSignedQuotaCookie(res, req, payload) {
+  try {
+    const b64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    const sig = crypto.createHmac("sha256", SEARCH_TOKEN_SECRET).update(b64).digest("hex").slice(0, 24);
+    const maxAgeSec = Math.max(60, Math.ceil((payload.nextResetAtMs - Date.now()) / 1e3));
+    const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https" || IS_SERVERLESS;
+    const cookieParts = [
+      `lf_q=${b64}.${sig}`,
+      "Path=/",
+      `Max-Age=${maxAgeSec}`,
+      "HttpOnly",
+      "SameSite=Lax"
+    ];
+    if (isHttps) cookieParts.push("Secure");
+    res.setHeader("Set-Cookie", cookieParts.join("; "));
+  } catch {
+  }
+}
+function getSearchQuotaState(rateKey, isPaid, tzOffsetMinutes, cookieQuota) {
   const now = Date.now();
   const store = readSearchRateLimits();
   const { record, changed } = syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now);
-  if (changed) {
+  let mergedChanged = changed;
+  if (cookieQuota && cookieQuota.dailyCount >= record.dailyCount && now < cookieQuota.nextResetAtMs) {
+    const nextDaily = Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(cookieQuota.dailyCount));
+    if (nextDaily > record.dailyCount) {
+      record.dailyCount = nextDaily;
+      mergedChanged = true;
+    }
+    if (cookieQuota.nextResetAtMs > record.nextResetAtMs) {
+      record.nextResetAtMs = cookieQuota.nextResetAtMs;
+      mergedChanged = true;
+    }
+    if (typeof cookieQuota.lastSearchAtMs === "number" && (!record.lastSearchAtMs || cookieQuota.lastSearchAtMs > record.lastSearchAtMs)) {
+      record.lastSearchAtMs = cookieQuota.lastSearchAtMs;
+      mergedChanged = true;
+    }
+    if (mergedChanged) {
+      store[rateKey] = record;
+    }
+  }
+  if (mergedChanged) {
     try {
       writeSearchRateLimits(store);
     } catch {
@@ -1396,27 +2400,87 @@ function getSearchQuotaState(rateKey, isPaid, tzOffsetMinutes) {
     freeDailyLimit: FREE_DAILY_SEARCH_LIMIT,
     freeSearchesUsed: used,
     freeSearchesRemaining: remaining,
-    nextResetAt: new Date(record.nextResetAtMs).toISOString()
+    nextResetAt: new Date(record.nextResetAtMs).toISOString(),
+    nextResetAtMs: record.nextResetAtMs,
+    lastResetAtMs: record.lastResetAtMs,
+    lastSearchAtMs: record.lastSearchAtMs
   };
 }
 function getClientIp(req) {
-  const forwarded = req.headers["x-forwarded-for"];
-  const raw = Array.isArray(forwarded) ? forwarded[0] : typeof forwarded === "string" ? forwarded.split(",")[0] : req.ip;
-  return (raw || "unknown").trim();
+  const realIp = req.headers["x-real-ip"];
+  if (IS_SERVERLESS && typeof realIp === "string" && realIp.trim()) {
+    return realIp.trim();
+  }
+  if (!IS_SERVERLESS && req.socket?.remoteAddress) {
+    return req.socket.remoteAddress.trim();
+  }
+  return (req.ip || req.socket?.remoteAddress || "unknown").trim();
 }
-function createSignedSearchToken() {
-  const exp = Date.now() + 2 * 60 * 1e3;
+function hashUidTag(uid) {
+  return crypto.createHash("sha256").update(uid).digest("hex").slice(0, 12);
+}
+function createSignedSearchToken(uid) {
+  const exp = Date.now() + 60 * 1e3;
   const nonce = crypto.randomBytes(8).toString("hex");
-  const payload = `${exp}.${nonce}`;
+  const uidTag = hashUidTag(uid);
+  const payload = `${exp}.${nonce}.${uidTag}`;
   const sig = crypto.createHmac("sha256", SEARCH_TOKEN_SECRET).update(payload).digest("hex").slice(0, 24);
   return `${payload}.${sig}`;
 }
-function consumeSearchRateLimit(rateKey, isPaid, tzOffsetMinutes) {
+function verifySearchTokenForUid(token, uid, options) {
+  if (!token || typeof token !== "string" || !uid) return false;
+  const parts = token.split(".");
+  if (parts.length !== 4) return false;
+  const [expStr, nonce, uidTag, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= Date.now() || !nonce || !uidTag || !sig) {
+    return false;
+  }
+  if (uidTag !== hashUidTag(uid)) {
+    return false;
+  }
+  const expectedSig = crypto.createHmac("sha256", SEARCH_TOKEN_SECRET).update(`${expStr}.${nonce}.${uidTag}`).digest("hex").slice(0, 24);
+  if (sig.length !== expectedSig.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+    return false;
+  }
+  const scopedNonce = `${options.scope || "default"}:${nonce}`;
+  if (consumedSearchNonces.has(scopedNonce)) {
+    return false;
+  }
+  if (options.consume) {
+    consumedSearchNonces.add(scopedNonce);
+    if (consumedSearchNonces.size > 1e3) {
+      const first = consumedSearchNonces.values().next().value;
+      if (first) consumedSearchNonces.delete(first);
+    }
+  }
+  return true;
+}
+function consumeSearchRateLimit(rateKey, isPaid, tzOffsetMinutes, uidForToken, clientIp, cookieQuota) {
   const now = Date.now();
   const store = readSearchRateLimits();
   const { record } = syncUserLimitRecord(store, rateKey, tzOffsetMinutes, now);
+  if (cookieQuota && cookieQuota.dailyCount > record.dailyCount && now < cookieQuota.nextResetAtMs) {
+    record.dailyCount = Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(cookieQuota.dailyCount));
+    record.nextResetAtMs = Math.max(record.nextResetAtMs, cookieQuota.nextResetAtMs);
+  }
   const nextResetIso = new Date(record.nextResetAtMs).toISOString();
   if (!isPaid) {
+    const ipKey = clientIp && clientIp !== "unknown" ? `ip:${clientIp}` : "";
+    if (ipKey) {
+      const { record: ipRec } = syncUserLimitRecord(store, ipKey, tzOffsetMinutes, now);
+      if (ipRec.dailyCount >= FREE_DAILY_IP_SEARCH_LIMIT) {
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil((ipRec.nextResetAtMs - now) / 1e3)),
+          freeSearchesUsed: record.dailyCount,
+          freeSearchesRemaining: Math.max(0, FREE_DAILY_SEARCH_LIMIT - record.dailyCount),
+          nextResetAt: nextResetIso,
+          nextResetAtMs: record.nextResetAtMs,
+          lastResetAtMs: record.lastResetAtMs
+        };
+      }
+    }
     if (record.dailyCount >= FREE_DAILY_SEARCH_LIMIT) {
       store[rateKey] = record;
       try {
@@ -1429,12 +2493,18 @@ function consumeSearchRateLimit(rateKey, isPaid, tzOffsetMinutes) {
         retryAfterSeconds: Math.max(1, Math.ceil((record.nextResetAtMs - now) / 1e3)),
         freeSearchesUsed: record.dailyCount,
         freeSearchesRemaining: 0,
-        nextResetAt: nextResetIso
+        nextResetAt: nextResetIso,
+        nextResetAtMs: record.nextResetAtMs,
+        lastResetAtMs: record.lastResetAtMs
       };
     }
     record.dailyCount += 1;
     record.lastSearchAtMs = now;
     store[rateKey] = record;
+    if (ipKey && store[ipKey] && !Array.isArray(store[ipKey])) {
+      store[ipKey].dailyCount += 1;
+      store[ipKey].lastSearchAtMs = now;
+    }
     try {
       writeSearchRateLimits(store);
     } catch {
@@ -1445,35 +2515,122 @@ function consumeSearchRateLimit(rateKey, isPaid, tzOffsetMinutes) {
       freeSearchesUsed: record.dailyCount,
       freeSearchesRemaining: Math.max(0, FREE_DAILY_SEARCH_LIMIT - record.dailyCount),
       nextResetAt: nextResetIso,
-      searchToken: createSignedSearchToken()
+      nextResetAtMs: record.nextResetAtMs,
+      lastResetAtMs: record.lastResetAtMs,
+      lastSearchAtMs: record.lastSearchAtMs,
+      searchToken: createSignedSearchToken(uidForToken)
     };
   }
-  const effectiveWindowStart = Math.max(now - SEARCH_WINDOW_MS, record.lastResetAtMs);
-  const recent = record.hourlyTimestamps.filter(
-    (ts) => typeof ts === "number" && ts > effectiveWindowStart && ts <= now + 1e3
-  );
-  if (recent.length >= SEARCH_HOURLY_LIMIT) {
-    const oldestInWindow = recent[0];
-    const retryAfterSeconds = Math.max(
-      1,
-      Math.ceil((oldestInWindow + SEARCH_WINDOW_MS - now) / 1e3)
+  let paidDailyCount = Math.max(0, Math.floor(record.paidDailyCount ?? 0));
+  let paidNextResetAtMs = typeof record.paidNextResetAtMs === "number" && record.paidNextResetAtMs > now ? record.paidNextResetAtMs : record.nextResetAtMs;
+  if (cookieQuota && typeof cookieQuota.paidDailyCount === "number" && typeof cookieQuota.paidNextResetAtMs === "number" && now < cookieQuota.paidNextResetAtMs) {
+    paidDailyCount = Math.max(
+      paidDailyCount,
+      Math.min(PAID_SEARCH_DAILY_LIMIT, Math.floor(cookieQuota.paidDailyCount))
     );
-    record.hourlyTimestamps = recent;
-    store[rateKey] = record;
-    try {
-      writeSearchRateLimits(store);
-    } catch {
-    }
-    return {
-      allowed: false,
-      retryAfterSeconds,
-      freeSearchesUsed: 0,
-      freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
-      nextResetAt: nextResetIso
-    };
+    paidNextResetAtMs = Math.max(paidNextResetAtMs, cookieQuota.paidNextResetAtMs);
   }
-  recent.push(now);
-  record.hourlyTimestamps = recent;
+  const mergedLastSearchMs = Math.max(
+    record.lastSearchAtMs ?? 0,
+    typeof cookieQuota?.lastSearchAtMs === "number" ? cookieQuota.lastSearchAtMs : 0
+  );
+  const mergedTsSet = /* @__PURE__ */ new Set();
+  for (const ts of record.hourlyTimestamps) {
+    if (ts > now - SEARCH_WINDOW_MS && ts <= now + 1e3) {
+      mergedTsSet.add(Math.floor(ts / 1e3) * 1e3);
+    }
+  }
+  if (Array.isArray(cookieQuota?.paidHourlyTsSec)) {
+    for (const sec of cookieQuota.paidHourlyTsSec) {
+      if (typeof sec === "number" && Number.isFinite(sec)) {
+        const ms = Math.floor(sec) * 1e3;
+        if (ms > now - SEARCH_WINDOW_MS && ms <= now + 1e3) {
+          mergedTsSet.add(ms);
+        }
+      }
+    }
+  }
+  const hourlyTimestamps = Array.from(mergedTsSet).sort((a, b) => a - b);
+  const lastMinuteTimestamps = hourlyTimestamps.filter((ts) => ts > now - MINUTE_MS);
+  const currentHourlyTsSec = hourlyTimestamps.slice(-PAID_SEARCH_HOURLY_LIMIT).map((ts) => Math.floor(ts / 1e3));
+  const paidNextResetIso = new Date(paidNextResetAtMs).toISOString();
+  const buildPaidDenied = (retryAfterSeconds, error) => ({
+    allowed: false,
+    dailyLimitReached: false,
+    paidFairUseLimitReached: true,
+    retryAfterSeconds: Math.max(1, retryAfterSeconds),
+    freeSearchesUsed: 0,
+    freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
+    paidSearchesUsed: paidDailyCount,
+    paidSearchesRemaining: Math.max(0, PAID_SEARCH_DAILY_LIMIT - paidDailyCount),
+    paidNextResetAtMs,
+    paidHourlyTsSec: currentHourlyTsSec,
+    nextResetAt: paidNextResetIso,
+    nextResetAtMs: paidNextResetAtMs,
+    lastResetAtMs: record.lastResetAtMs,
+    lastSearchAtMs: mergedLastSearchMs || void 0,
+    error
+  });
+  if (mergedLastSearchMs > 0 && now - mergedLastSearchMs < PAID_SEARCH_COOLDOWN_MS) {
+    const waitSec = Math.max(1, Math.ceil((PAID_SEARCH_COOLDOWN_MS - (now - mergedLastSearchMs)) / 1e3));
+    return buildPaidDenied(
+      waitSec,
+      `Please wait ${waitSec}s before starting another scan (anti-abuse cooldown).`
+    );
+  }
+  if (lastMinuteTimestamps.length >= PAID_SEARCH_PER_MINUTE_LIMIT) {
+    const oldestMinTs = lastMinuteTimestamps[0] ?? now;
+    const waitSec = Math.max(1, Math.ceil((oldestMinTs + MINUTE_MS - now) / 1e3));
+    return buildPaidDenied(
+      waitSec,
+      `Scan pace limit reached (${PAID_SEARCH_PER_MINUTE_LIMIT} scans/minute). Please wait ${formatRetryWait(waitSec)} and try again.`
+    );
+  }
+  const ipTag = clientIp && clientIp !== "unknown" ? clientIp : "";
+  if (ipTag) {
+    const ipBurst = enforceMultiWindowLimit([
+      {
+        key: `paid_search_ip_min:${ipTag}`,
+        max: PAID_SEARCH_IP_PER_MINUTE_LIMIT,
+        windowMs: MINUTE_MS,
+        label: "minute"
+      },
+      {
+        key: `paid_search_ip_hr:${ipTag}`,
+        max: PAID_SEARCH_IP_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: "hour"
+      }
+    ]);
+    if (!ipBurst.allowed) {
+      return buildPaidDenied(
+        ipBurst.retryAfterSeconds,
+        `High scan activity detected from this network. Please wait ${formatRetryWait(ipBurst.retryAfterSeconds)} and try again.`
+      );
+    }
+  }
+  if (hourlyTimestamps.length >= PAID_SEARCH_HOURLY_LIMIT) {
+    const oldestHrTs = hourlyTimestamps[0] ?? now;
+    const waitSec = Math.max(1, Math.ceil((oldestHrTs + SEARCH_WINDOW_MS - now) / 1e3));
+    return buildPaidDenied(
+      waitSec,
+      `Hourly fair-use limit reached (${PAID_SEARCH_HOURLY_LIMIT} scans/hour). Please try again in ${formatRetryWait(waitSec)}.`
+    );
+  }
+  if (paidDailyCount >= PAID_SEARCH_DAILY_LIMIT) {
+    const waitSec = Math.max(1, Math.ceil((paidNextResetAtMs - now) / 1e3));
+    return buildPaidDenied(
+      waitSec,
+      `Daily fair-use limit reached (${PAID_SEARCH_DAILY_LIMIT} scans/day). Your limit resets automatically at 12:00 AM.`
+    );
+  }
+  paidDailyCount += 1;
+  hourlyTimestamps.push(now);
+  const prunedHourly = hourlyTimestamps.slice(-PAID_SEARCH_HOURLY_LIMIT);
+  const updatedHourlyTsSec = prunedHourly.map((ts) => Math.floor(ts / 1e3));
+  record.paidDailyCount = paidDailyCount;
+  record.paidNextResetAtMs = paidNextResetAtMs;
+  record.hourlyTimestamps = prunedHourly;
   record.lastSearchAtMs = now;
   store[rateKey] = record;
   try {
@@ -1485,38 +2642,34 @@ function consumeSearchRateLimit(rateKey, isPaid, tzOffsetMinutes) {
     retryAfterSeconds: 0,
     freeSearchesUsed: 0,
     freeSearchesRemaining: FREE_DAILY_SEARCH_LIMIT,
-    nextResetAt: nextResetIso,
-    searchToken: createSignedSearchToken()
+    paidSearchesUsed: paidDailyCount,
+    paidSearchesRemaining: Math.max(0, PAID_SEARCH_DAILY_LIMIT - paidDailyCount),
+    paidNextResetAtMs,
+    paidHourlyTsSec: updatedHourlyTsSec,
+    nextResetAt: paidNextResetIso,
+    nextResetAtMs: paidNextResetAtMs,
+    lastResetAtMs: record.lastResetAtMs,
+    lastSearchAtMs: now,
+    searchToken: createSignedSearchToken(uidForToken)
   };
 }
-function consumeValidSearchToken(token) {
-  if (!token || typeof token !== "string") return false;
-  const parts = token.split(".");
-  if (parts.length !== 3) return false;
-  const [expStr, nonce, sig] = parts;
-  const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp <= Date.now() || !nonce || !sig) {
-    return false;
-  }
-  const expectedSig = crypto.createHmac("sha256", SEARCH_TOKEN_SECRET).update(`${expStr}.${nonce}`).digest("hex").slice(0, 24);
-  if (sig.length !== expectedSig.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
-    return false;
-  }
-  if (consumedSearchNonces.has(nonce)) {
-    return false;
-  }
-  consumedSearchNonces.add(nonce);
-  if (consumedSearchNonces.size > 500) {
-    const first = consumedSearchNonces.values().next().value;
-    if (first) consumedSearchNonces.delete(first);
-  }
-  return true;
-}
-function hasActiveFreeEnrichmentAccess(uid, tzOffsetMinutes) {
+function hasActiveFreeEnrichmentAccess(uid, tzOffsetMinutes, cookieQuota) {
   if (!uid) return false;
   const now = Date.now();
   const store = readSearchRateLimits();
   const { record, changed } = syncUserLimitRecord(store, `uid:${uid}`, tzOffsetMinutes, now);
+  if (cookieQuota && cookieQuota.dailyCount >= record.dailyCount && now < cookieQuota.nextResetAtMs) {
+    if (cookieQuota.dailyCount > record.dailyCount) {
+      record.dailyCount = Math.min(FREE_DAILY_SEARCH_LIMIT, Math.floor(cookieQuota.dailyCount));
+    }
+    if (cookieQuota.nextResetAtMs > record.nextResetAtMs) {
+      record.nextResetAtMs = cookieQuota.nextResetAtMs;
+    }
+    if (typeof cookieQuota.lastSearchAtMs === "number" && (!record.lastSearchAtMs || cookieQuota.lastSearchAtMs > record.lastSearchAtMs)) {
+      record.lastSearchAtMs = cookieQuota.lastSearchAtMs;
+    }
+    store[`uid:${uid}`] = record;
+  }
   if (changed) {
     try {
       writeSearchRateLimits(store);
@@ -1544,17 +2697,89 @@ function createApiApp() {
   });
   app2.post("/api/search/authorize", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    const { uid: bodyUidRaw, tzOffsetMinutes: rawTz } = req.body || {};
-    const bodyUid = typeof bodyUidRaw === "string" ? bodyUidRaw.trim() : "";
-    const uid = verifiedUser?.uid || bodyUid;
-    if (!uid) {
-      res.status(401).json({ ok: false, error: "Sign in required to run a search." });
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in with Google required to run a search." });
       return;
     }
+    const { tzOffsetMinutes: rawTz } = req.body || {};
+    const uid = verifiedUser.uid;
     const tzOffsetMinutes = normalizeTzOffsetMinutes(rawTz);
-    const isPaid = Boolean(getActiveSubscription(uid));
-    const result = consumeSearchRateLimit(`uid:${uid}`, isPaid, tzOffsetMinutes);
+    const isPaid = Boolean(await getActiveSubscriptionAsync(uid, verifiedUser.idToken));
+    const cookieQuota = readSignedQuotaCookie(req, uid);
+    const fsQuota = await getUserQuotaFromFirestore(uid, verifiedUser.idToken);
+    const now = Date.now();
+    const fsFreeActiveWindow = !isPaid && fsQuota && fsQuota.exists && fsQuota.freeSearchesUsed > 0 && (fsQuota.freeQuotaResetAtMs === null || fsQuota.freeQuotaResetAtMs > now);
+    const fsPaidActiveWindow = isPaid && fsQuota && fsQuota.exists && fsQuota.paidSearchesUsed > 0 && (fsQuota.paidQuotaResetAtMs === null || fsQuota.paidQuotaResetAtMs > now);
+    const mergedExternalQuota = (() => {
+      if (!fsFreeActiveWindow && !fsPaidActiveWindow) return cookieQuota;
+      const fsFreeNextReset = fsQuota?.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzOffsetMinutes);
+      const fsPaidNextReset = fsQuota?.paidQuotaResetAtMs ?? computeNextMidnightMs(now, tzOffsetMinutes);
+      const base = cookieQuota ? { ...cookieQuota } : {
+        uid,
+        dailyCount: 0,
+        lastResetAtMs: now,
+        nextResetAtMs: fsFreeNextReset
+      };
+      if (fsFreeActiveWindow && fsQuota) {
+        base.dailyCount = Math.max(base.dailyCount, fsQuota.freeSearchesUsed);
+        base.nextResetAtMs = Math.max(base.nextResetAtMs, fsFreeNextReset);
+      }
+      if (fsPaidActiveWindow && fsQuota) {
+        base.paidDailyCount = Math.max(base.paidDailyCount ?? 0, fsQuota.paidSearchesUsed);
+        base.paidNextResetAtMs = Math.max(base.paidNextResetAtMs ?? 0, fsPaidNextReset);
+      }
+      return base;
+    })();
+    const result = consumeSearchRateLimit(
+      `uid:${uid}`,
+      isPaid,
+      tzOffsetMinutes,
+      uid,
+      getClientIp(req),
+      mergedExternalQuota
+    );
+    if (!isPaid) {
+      setSignedQuotaCookie(res, req, {
+        uid,
+        dailyCount: result.freeSearchesUsed,
+        lastResetAtMs: result.lastResetAtMs,
+        nextResetAtMs: result.nextResetAtMs,
+        lastSearchAtMs: result.lastSearchAtMs
+      });
+      await syncUserQuotaToFirestore({
+        uid,
+        email: verifiedUser.rawEmail || verifiedUser.email,
+        displayName: verifiedUser.displayName,
+        freeSearchesUsed: result.freeSearchesUsed,
+        nextResetAtMs: result.nextResetAtMs,
+        idToken: verifiedUser.idToken,
+        fsState: fsQuota
+      });
+    } else {
+      setSignedQuotaCookie(res, req, {
+        uid,
+        dailyCount: cookieQuota?.dailyCount ?? 0,
+        lastResetAtMs: result.lastResetAtMs,
+        nextResetAtMs: result.paidNextResetAtMs ?? result.nextResetAtMs,
+        lastSearchAtMs: result.lastSearchAtMs,
+        paidDailyCount: result.paidSearchesUsed ?? 0,
+        paidNextResetAtMs: result.paidNextResetAtMs ?? result.nextResetAtMs,
+        paidHourlyTsSec: result.paidHourlyTsSec ?? []
+      });
+      if (result.allowed && typeof result.paidSearchesUsed === "number") {
+        await syncUserPaidQuotaToFirestore({
+          uid,
+          email: verifiedUser.rawEmail || verifiedUser.email,
+          displayName: verifiedUser.displayName,
+          paidSearchesUsed: result.paidSearchesUsed,
+          nextResetAtMs: result.paidNextResetAtMs ?? result.nextResetAtMs,
+          idToken: verifiedUser.idToken,
+          fsState: fsQuota
+        });
+      }
+    }
     if (!result.allowed) {
+      res.setHeader("Retry-After", String(Math.max(1, result.retryAfterSeconds)));
       if (result.dailyLimitReached) {
         res.status(429).json({
           ok: false,
@@ -1569,10 +2794,14 @@ function createApiApp() {
       }
       res.status(429).json({
         ok: false,
+        dailyLimitReached: false,
+        paidFairUseLimitReached: Boolean(result.paidFairUseLimitReached),
         rateLimited: true,
         retryAfterSeconds: result.retryAfterSeconds,
         nextResetAt: result.nextResetAt,
-        error: "Search temporarily paused due to high scan activity. Please try again in a few minutes."
+        paidSearchesUsed: result.paidSearchesUsed,
+        paidSearchesRemaining: result.paidSearchesRemaining,
+        error: result.error || "Search temporarily paused due to high scan activity. Please try again in a few minutes."
       });
       return;
     }
@@ -1581,30 +2810,87 @@ function createApiApp() {
       searchToken: result.searchToken,
       freeSearchesUsed: result.freeSearchesUsed,
       freeSearchesRemaining: result.freeSearchesRemaining,
+      paidSearchesUsed: result.paidSearchesUsed,
+      paidSearchesRemaining: result.paidSearchesRemaining,
       nextResetAt: result.nextResetAt
     });
   });
   app2.get("/api/payments/status", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    const queryUid = typeof req.query.uid === "string" ? req.query.uid.trim() : "";
-    const uid = verifiedUser?.uid || queryUid;
-    if (!uid) {
-      res.status(400).json({ ok: false, error: "Authentication or uid is required." });
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Valid Firebase session token is required." });
       return;
     }
+    const uid = verifiedUser.uid;
     const tzOffsetMinutes = normalizeTzOffsetMinutes(req.query.tzOffsetMinutes);
-    const active = getActiveSubscription(uid);
-    const quota = getSearchQuotaState(`uid:${uid}`, Boolean(active), tzOffsetMinutes);
-    const latestRequest = getLatestRequestForUid(uid);
+    const active = await getActiveSubscriptionAsync(uid, verifiedUser.idToken);
+    const cookieQuota = readSignedQuotaCookie(req, uid);
+    const fsQuota = await getUserQuotaFromFirestore(uid, verifiedUser.idToken);
+    const now = Date.now();
+    if (!active && fsQuota && fsQuota.exists && fsQuota.freeQuotaResetAtMs !== null && fsQuota.freeQuotaResetAtMs <= now) {
+      await syncUserQuotaToFirestore({
+        uid,
+        email: verifiedUser.rawEmail || verifiedUser.email,
+        displayName: verifiedUser.displayName,
+        freeSearchesUsed: 0,
+        nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+        idToken: verifiedUser.idToken,
+        fsState: fsQuota
+      });
+    } else if (active && fsQuota && fsQuota.exists && fsQuota.paidQuotaResetAtMs !== null && fsQuota.paidQuotaResetAtMs <= now) {
+      await syncUserPaidQuotaToFirestore({
+        uid,
+        email: verifiedUser.rawEmail || verifiedUser.email,
+        displayName: verifiedUser.displayName,
+        paidSearchesUsed: 0,
+        nextResetAtMs: computeNextMidnightMs(now, tzOffsetMinutes),
+        idToken: verifiedUser.idToken,
+        fsState: fsQuota
+      });
+    }
+    const fsIsActiveWindow = !active && fsQuota && fsQuota.exists && fsQuota.freeSearchesUsed > 0 && (fsQuota.freeQuotaResetAtMs === null || fsQuota.freeQuotaResetAtMs > now);
+    const mergedQuotaHint = (() => {
+      if (!fsIsActiveWindow) return cookieQuota;
+      const fsNextReset = fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzOffsetMinutes);
+      if (!cookieQuota) {
+        return {
+          uid,
+          dailyCount: fsQuota.freeSearchesUsed,
+          lastResetAtMs: now,
+          nextResetAtMs: fsNextReset
+        };
+      }
+      return {
+        uid,
+        dailyCount: Math.max(cookieQuota.dailyCount, fsQuota.freeSearchesUsed),
+        lastResetAtMs: cookieQuota.lastResetAtMs,
+        nextResetAtMs: Math.max(cookieQuota.nextResetAtMs, fsNextReset),
+        lastSearchAtMs: cookieQuota.lastSearchAtMs
+      };
+    })();
+    const quota = getSearchQuotaState(`uid:${uid}`, Boolean(active), tzOffsetMinutes, mergedQuotaHint);
+    if (!active) {
+      setSignedQuotaCookie(res, req, {
+        uid,
+        dailyCount: quota.freeSearchesUsed,
+        lastResetAtMs: quota.lastResetAtMs,
+        nextResetAtMs: quota.nextResetAtMs,
+        lastSearchAtMs: quota.lastSearchAtMs
+      });
+    }
+    const userRequests = await listUserPaymentRequestsAsync(uid, verifiedUser.idToken);
+    const latestRequest = userRequests[0] ?? null;
     const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || "";
     const razorpayEnabled = Boolean(
       razorpayKeyId && process.env.RAZORPAY_KEY_SECRET?.trim()
     );
-    const adminUser = Boolean(verifiedUser && isAdminEmail(verifiedUser.email));
-    const allActiveSubs = adminUser ? Object.values(readSubscriptions()).filter((s) => getActiveSubscription(s.uid) !== null) : [];
-    const pendingUtrCount = adminUser ? Object.values(readPaymentRequests()).filter((r) => r.status === "pending").length : 0;
+    const adminUser = Boolean(verifiedUser.emailVerified && isAdminEmail(verifiedUser.email));
+    const allActiveSubs = adminUser ? await listActiveSubscriptionsAsync(verifiedUser.idToken) : [];
+    const allRequests = adminUser ? await listPaymentRequestsAsync(verifiedUser.idToken) : [];
+    const pendingUtrCount = adminUser ? allRequests.filter((r) => r.status === "pending").length : 0;
     const activePaidCount = allActiveSubs.length;
     const totalRevenueInr = allActiveSubs.reduce((acc, s) => acc + (s.amountInr || 0), 0);
+    const paidDailyUsed = active && fsQuota && fsQuota.exists && (fsQuota.paidQuotaResetAtMs === null || fsQuota.paidQuotaResetAtMs > now) ? fsQuota.paidSearchesUsed : 0;
     res.json({
       ok: true,
       serverVerified: true,
@@ -1617,6 +2903,10 @@ function createApiApp() {
       freeDailyLimit: quota.freeDailyLimit,
       freeSearchesUsed: quota.freeSearchesUsed,
       freeSearchesRemaining: quota.freeSearchesRemaining,
+      paidDailyLimit: PAID_SEARCH_DAILY_LIMIT,
+      paidHourlyLimit: PAID_SEARCH_HOURLY_LIMIT,
+      paidSearchesUsed: paidDailyUsed,
+      paidSearchesRemaining: Math.max(0, PAID_SEARCH_DAILY_LIMIT - paidDailyUsed),
       nextResetAt: quota.nextResetAt,
       isAdmin: adminUser,
       pendingUtrCount,
@@ -1656,27 +2946,35 @@ function createApiApp() {
       res.status(400).json({ ok: false, error: utrCheck.reason });
       return;
     }
-    const requests = readPaymentRequests();
-    const existing = requests[utrCheck.normalized];
-    if (existing) {
-      if (existing.uid !== verifiedUser.uid) {
-        res.status(409).json({
-          ok: false,
-          error: "This 12-digit UTR has already been submitted on another account."
-        });
-        return;
-      }
-      if (existing.status === "pending") {
+    const userRequests = await listUserPaymentRequestsAsync(verifiedUser.uid, verifiedUser.idToken);
+    const userPendingCount = userRequests.filter((r) => r.status === "pending").length;
+    if (userPendingCount >= 3) {
+      res.status(429).json({
+        ok: false,
+        error: "You already have 3 UTR verification requests awaiting review. Please wait for review before submitting another."
+      });
+      return;
+    }
+    if (!checkBurstLimit(`utr_submit:${verifiedUser.uid}`, 5, 60 * 60 * 1e3)) {
+      res.status(429).json({
+        ok: false,
+        error: "Too many UTR submissions in the last hour. Please try again later."
+      });
+      return;
+    }
+    const existingMine = userRequests.find((r) => r.utr === utrCheck.normalized);
+    if (existingMine) {
+      if (existingMine.status === "pending") {
         res.status(409).json({
           ok: false,
           error: `UTR ${utrCheck.normalized} is already queued and awaiting bank/UPI verification.`
         });
         return;
       }
-      if (existing.status === "rejected") {
+      if (existingMine.status === "rejected") {
         res.status(400).json({
           ok: false,
-          error: existing.note || `UTR ${utrCheck.normalized} was rejected as not received. Enter a valid UTR.`
+          error: existingMine.note || `UTR ${utrCheck.normalized} was rejected as not received. Enter a valid UTR.`
         });
         return;
       }
@@ -1691,14 +2989,27 @@ function createApiApp() {
     const entry = {
       utr: utrCheck.normalized,
       uid: verifiedUser.uid,
-      email: verifiedUser.email,
+      email: verifiedUser.rawEmail || verifiedUser.email,
       plan,
       amountInr,
       status: "pending",
       submittedAt: nowIso
     };
-    requests[utrCheck.normalized] = entry;
-    writePaymentRequests(requests);
+    const created = await createPaymentRequestInFirestore(entry, verifiedUser.idToken);
+    if (!created.ok) {
+      if (created.alreadyExists) {
+        res.status(409).json({
+          ok: false,
+          error: "This 12-digit UTR has already been submitted on another account."
+        });
+        return;
+      }
+      res.status(503).json({
+        ok: false,
+        error: "Unable to save UTR verification request right now. Please try again."
+      });
+      return;
+    }
     res.json({
       ok: true,
       hasActivePlan: false,
@@ -1823,16 +3134,12 @@ function createApiApp() {
   resetExhaustedSearchLimitsInStore({ onlyOutdatedEpoch: true });
   app2.get("/api/admin/payments", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: "Admin access required." });
       return;
     }
-    const requests = Object.values(readPaymentRequests()).sort(
-      (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
-    );
-    const subscriptions = Object.values(readSubscriptions()).filter(
-      (s) => getActiveSubscription(s.uid) !== null
-    );
+    const requests = await listPaymentRequestsAsync(verifiedUser.idToken);
+    const subscriptions = await listActiveSubscriptionsAsync(verifiedUser.idToken);
     const limitsStore = readSearchRateLimits();
     const now = Date.now();
     const exhaustedFreeCount = Object.values(limitsStore).filter((raw) => {
@@ -1852,7 +3159,7 @@ function createApiApp() {
   });
   app2.post("/api/admin/limits/reset", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: "Admin access required." });
       return;
     }
@@ -1862,14 +3169,13 @@ function createApiApp() {
   });
   app2.post("/api/admin/payments/approve", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: "Admin access required." });
       return;
     }
     const { utr } = req.body;
     const cleanUtr = (utr || "").trim();
-    const requests = readPaymentRequests();
-    const entry = requests[cleanUtr];
+    const entry = cleanUtr ? await getPaymentRequestAsync(cleanUtr, verifiedUser.idToken) : null;
     if (!entry) {
       res.status(404).json({ ok: false, error: "UTR request not found." });
       return;
@@ -1880,70 +3186,104 @@ function createApiApp() {
     entry.status = "approved";
     entry.reviewedAt = nowIso;
     entry.reviewedBy = verifiedUser.email;
-    requests[cleanUtr] = entry;
-    writePaymentRequests(requests);
-    const subs = readSubscriptions();
-    subs[entry.uid] = {
+    const subscription = {
       uid: entry.uid,
       email: entry.email,
       plan: entry.plan,
       amountInr: entry.amountInr,
       paymentRef: entry.utr,
-      paymentToken: crypto.randomBytes(24).toString("hex"),
       verifiedBy: "admin_utr_approved",
       activatedAt: nowIso,
       expiresAt,
       updatedAt: nowIso
     };
-    writeSubscriptions(subs);
-    res.json({ ok: true, approved: entry, subscription: subs[entry.uid] });
+    const subSaved = await saveSubscriptionToFirestore(subscription, verifiedUser.idToken);
+    if (!subSaved.ok) {
+      res.status(502).json({
+        ok: false,
+        error: subSaved.error || "Failed to save paid subscription to Firestore. Ensure Firebase rules are deployed and try again."
+      });
+      return;
+    }
+    const reqUpdated = await updatePaymentRequestStatusInFirestore(
+      cleanUtr,
+      {
+        status: "approved",
+        reviewedAt: nowIso,
+        reviewedBy: verifiedUser.email
+      },
+      verifiedUser.idToken,
+      entry
+    );
+    if (!reqUpdated) {
+      console.warn("[Firestore] Subscription saved, but payment_requests status update failed for UTR:", cleanUtr);
+    }
+    res.json({ ok: true, approved: entry, subscription });
   });
   app2.post("/api/admin/payments/reject", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: "Admin access required." });
       return;
     }
     const { utr, note } = req.body;
     const cleanUtr = (utr || "").trim();
-    const requests = readPaymentRequests();
-    const entry = requests[cleanUtr];
+    const entry = cleanUtr ? await getPaymentRequestAsync(cleanUtr, verifiedUser.idToken) : null;
     if (!entry) {
       res.status(404).json({ ok: false, error: "UTR request not found." });
       return;
     }
+    const cleanNote = (note || "UTR not matched in bank/UPI statement.").slice(0, 200);
+    const reviewedAt = (/* @__PURE__ */ new Date()).toISOString();
     entry.status = "rejected";
-    entry.note = (note || "UTR not matched in bank/UPI statement.").slice(0, 200);
-    entry.reviewedAt = (/* @__PURE__ */ new Date()).toISOString();
+    entry.note = cleanNote;
+    entry.reviewedAt = reviewedAt;
     entry.reviewedBy = verifiedUser.email;
-    requests[cleanUtr] = entry;
-    writePaymentRequests(requests);
-    const subs = readSubscriptions();
-    if (subs[entry.uid]?.paymentRef === cleanUtr) {
-      delete subs[entry.uid];
-      writeSubscriptions(subs);
+    await updatePaymentRequestStatusInFirestore(
+      cleanUtr,
+      {
+        status: "rejected",
+        reviewedAt,
+        reviewedBy: verifiedUser.email,
+        note: cleanNote
+      },
+      verifiedUser.idToken,
+      entry
+    );
+    const activeSub = await getActiveSubscriptionAsync(entry.uid, verifiedUser.idToken);
+    if (activeSub?.paymentRef === cleanUtr) {
+      await deleteSubscriptionFromFirestore(entry.uid, verifiedUser.idToken);
     }
     res.json({ ok: true, rejected: entry });
   });
   app2.post("/api/admin/payments/revoke", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    if (!verifiedUser || !isAdminEmail(verifiedUser.email)) {
+    if (!verifiedUser || !verifiedUser.emailVerified || !isAdminEmail(verifiedUser.email)) {
       res.status(403).json({ ok: false, error: "Admin access required." });
       return;
     }
     const { uid, all } = req.body;
     if (all) {
+      const subs = await listActiveSubscriptionsAsync(verifiedUser.idToken);
+      await Promise.all(
+        subs.map((s) => deleteSubscriptionFromFirestore(s.uid, verifiedUser.idToken))
+      );
       writeSubscriptions({});
       res.json({ ok: true, clearedAll: true });
       return;
     }
     const cleanUid = (uid || "").trim();
-    const subs = readSubscriptions();
-    delete subs[cleanUid];
-    writeSubscriptions(subs);
+    if (cleanUid) {
+      await deleteSubscriptionFromFirestore(cleanUid, verifiedUser.idToken);
+    }
     res.json({ ok: true, revokedUid: cleanUid });
   });
   app2.post("/api/ai/lead-summary", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in with Google required." });
+      return;
+    }
     if (!ai) {
       res.status(503).json({
         ok: false,
@@ -1951,12 +3291,52 @@ function createApiApp() {
       });
       return;
     }
-    const { uid, lead, notes, agencyName, senderName, offerSummary } = req.body;
-    if (!getActiveSubscription(uid)) {
+    const { lead, notes, agencyName, senderName, offerSummary } = req.body;
+    if (!await getActiveSubscriptionAsync(verifiedUser.uid, verifiedUser.idToken)) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,
         error: "Active paid plan (\u20B999/week or \u20B9199/month) verified on server is required for AI Lead Audit & Ice-Breakers."
+      });
+      return;
+    }
+    const aiClientIp = getClientIp(req);
+    const aiRateChecks = [
+      {
+        key: `ai_summary_min:${verifiedUser.uid}`,
+        max: PAID_AI_SUMMARY_PER_MINUTE_LIMIT,
+        windowMs: MINUTE_MS,
+        label: "minute"
+      },
+      {
+        key: `ai_summary_hr:${verifiedUser.uid}`,
+        max: PAID_AI_SUMMARY_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: "hour"
+      },
+      {
+        key: `ai_summary_day:${verifiedUser.uid}`,
+        max: PAID_AI_SUMMARY_DAILY_LIMIT,
+        windowMs: DAY_MS,
+        label: "day"
+      }
+    ];
+    if (aiClientIp && aiClientIp !== "unknown") {
+      aiRateChecks.push({
+        key: `ai_summary_ip_hr:${aiClientIp}`,
+        max: PAID_AI_SUMMARY_IP_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: "hour"
+      });
+    }
+    const aiLimit = enforceMultiWindowLimit(aiRateChecks);
+    if (!aiLimit.allowed) {
+      res.setHeader("Retry-After", String(aiLimit.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        retryAfterSeconds: aiLimit.retryAfterSeconds,
+        error: `AI Lead Audit fair-use limit reached (${PAID_AI_SUMMARY_PER_MINUTE_LIMIT}/min, ${PAID_AI_SUMMARY_HOURLY_LIMIT}/hour). Please try again in ${formatRetryWait(aiLimit.retryAfterSeconds)}.`
       });
       return;
     }
@@ -1976,16 +3356,16 @@ function createApiApp() {
       missingAssets.push(`Missing/unlinked socials: ${lead.socialMissing.join(", ")}`);
     }
     const prompt = [
-      `Business Name: ${lead.name}`,
-      `Category: ${lead.category || "Local Business"}`,
-      `Location: ${lead.shortAddress || "Local area"}`,
+      `Business Name: ${String(lead.name).slice(0, 140)}`,
+      `Category: ${String(lead.category || "Local Business").slice(0, 80)}`,
+      `Location: ${String(lead.shortAddress || "Local area").slice(0, 160)}`,
       `Priority Score: ${lead.priorityScore ?? "N/A"}/100`,
-      `Rating: ${lead.rating !== null && lead.rating !== void 0 ? `${lead.rating.toFixed(1)} stars (${lead.userRatingCount ?? 0} reviews)` : `Unrated (${lead.userRatingCount ?? 0} reviews)`}`,
-      `GMB Status: ${lead.gmbStatusLabel || "Audited"}`,
-      `Website URL: ${lead.websiteUri || "NONE (Missing Website)"}`,
-      `Missing Digital Assets / Gaps: ${missingAssets.length > 0 ? missingAssets.join("; ") : "Minimal profile gaps (website & core GBP info present)"}`,
-      `Agency User Notes: ${notes?.trim() ? notes.trim() : "No manual call/CRM notes added yet."}`,
-      `Pitching Agency: ${agencyName || "Digital Agency"} (${senderName || "Team"}) offering ${offerSummary || "websites, GMB SEO, and social growth"}.`
+      `Rating: ${typeof lead.rating === "number" ? `${lead.rating.toFixed(1)} stars (${lead.userRatingCount ?? 0} reviews)` : `Unrated (${lead.userRatingCount ?? 0} reviews)`}`,
+      `GMB Status: ${String(lead.gmbStatusLabel || "Audited").slice(0, 60)}`,
+      `Website URL: ${String(lead.websiteUri || "NONE (Missing Website)").slice(0, 200)}`,
+      `Missing Digital Assets / Gaps: ${missingAssets.length > 0 ? missingAssets.slice(0, 8).join("; ").slice(0, 500) : "Minimal profile gaps (website & core GBP info present)"}`,
+      `Agency User Notes: ${notes?.trim() ? notes.trim().slice(0, 1500) : "No manual call/CRM notes added yet."}`,
+      `Pitching Agency: ${String(agencyName || "Digital Agency").slice(0, 100)} (${String(senderName || "Team").slice(0, 80)}) offering ${String(offerSummary || "websites, GMB SEO, and social growth").slice(0, 250)}.`
     ].join("\n");
     try {
       const response = await ai.models.generateContent({
@@ -2040,12 +3420,18 @@ function createApiApp() {
   });
   app2.post("/api/enrich/social", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    const { uid, websiteUri, businessName, category, address, tzOffsetMinutes } = req.body;
-    const resolvedUid = verifiedUser?.uid || (typeof uid === "string" ? uid.trim() : "");
-    const hasPaid = Boolean(getActiveSubscription(resolvedUid));
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in with Google required for lead enrichment." });
+      return;
+    }
+    const { websiteUri, businessName, category, address, tzOffsetMinutes } = req.body;
+    const resolvedUid = verifiedUser.uid;
+    const hasPaid = Boolean(await getActiveSubscriptionAsync(resolvedUid, verifiedUser.idToken));
+    const cookieQuota = readSignedQuotaCookie(req, resolvedUid);
     const hasFreeAccess = hasActiveFreeEnrichmentAccess(
       resolvedUid,
-      normalizeTzOffsetMinutes(tzOffsetMinutes)
+      normalizeTzOffsetMinutes(tzOffsetMinutes),
+      cookieQuota
     );
     if (!hasPaid && !hasFreeAccess) {
       res.status(402).json({
@@ -2054,6 +3440,60 @@ function createApiApp() {
         error: "Today's 3 free searches are used. Wait for the 12:00 AM daily reset or upgrade to a paid plan (\u20B999/week or \u20B9199/month)."
       });
       return;
+    }
+    const enrichClientIp = getClientIp(req);
+    if (!hasPaid) {
+      const freeEnrichLimit = checkBurstLimitWithRetry(`enrich:${resolvedUid}`, 30, SEARCH_WINDOW_MS);
+      if (!freeEnrichLimit.allowed) {
+        res.setHeader("Retry-After", String(freeEnrichLimit.retryAfterSeconds));
+        res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: freeEnrichLimit.retryAfterSeconds,
+          error: "Enrichment rate limit reached. Please wait a few minutes before enriching more leads."
+        });
+        return;
+      }
+    } else {
+      const paidEnrichChecks = [
+        {
+          key: `paid_enrich_min:${resolvedUid}`,
+          max: PAID_ENRICH_PER_MINUTE_LIMIT,
+          windowMs: MINUTE_MS,
+          label: "minute"
+        },
+        {
+          key: `paid_enrich_hr:${resolvedUid}`,
+          max: PAID_ENRICH_HOURLY_LIMIT,
+          windowMs: SEARCH_WINDOW_MS,
+          label: "hour"
+        },
+        {
+          key: `paid_enrich_day:${resolvedUid}`,
+          max: PAID_ENRICH_DAILY_LIMIT,
+          windowMs: DAY_MS,
+          label: "day"
+        }
+      ];
+      if (enrichClientIp && enrichClientIp !== "unknown") {
+        paidEnrichChecks.push({
+          key: `paid_enrich_ip_hr:${enrichClientIp}`,
+          max: PAID_ENRICH_IP_HOURLY_LIMIT,
+          windowMs: SEARCH_WINDOW_MS,
+          label: "hour"
+        });
+      }
+      const paidEnrichLimit = enforceMultiWindowLimit(paidEnrichChecks);
+      if (!paidEnrichLimit.allowed) {
+        res.setHeader("Retry-After", String(paidEnrichLimit.retryAfterSeconds));
+        res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: paidEnrichLimit.retryAfterSeconds,
+          error: `Enrichment fair-use limit reached (${PAID_ENRICH_HOURLY_LIMIT} leads/hour). Please try again in ${formatRetryWait(paidEnrichLimit.retryAfterSeconds)}.`
+        });
+        return;
+      }
     }
     const parsedUrl = websiteUri && typeof websiteUri === "string" ? validatePublicHttpUrl(websiteUri) : null;
     if (!parsedUrl && !businessName?.trim()) {
@@ -2333,7 +3773,12 @@ Rules: ONLY include facts and email addresses actually verified in search result
   const PLACES_API_KEY = process.env.GOOGLE_PLACES_API_KEY || process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || "";
   app2.get("/api/places/autocomplete", async (req, res) => {
     try {
-      const input = String(req.query.input || "").trim();
+      const clientIp = getClientIp(req);
+      if (!checkBurstLimit(`places_ac:${clientIp}`, 60, 60 * 1e3)) {
+        res.status(429).json({ suggestions: [], error: "Autocomplete rate limit reached." });
+        return;
+      }
+      const input = String(req.query.input || "").trim().slice(0, 120);
       if (!input || input.length < 2) {
         res.json({ suggestions: [] });
         return;
@@ -2426,12 +3871,18 @@ Rules: ONLY include facts and email addresses actually verified in search result
   });
   app2.get("/api/places/photo", async (req, res) => {
     try {
-      const name = String(req.query.name || "");
-      if (!name) {
-        res.status(400).send("Missing name");
+      const clientIp = getClientIp(req);
+      if (!checkBurstLimit(`places_photo:${clientIp}`, 120, 60 * 1e3)) {
+        res.status(429).send("Rate limit exceeded");
         return;
       }
-      const maxWidthPx = Number(req.query.maxWidthPx) || 640;
+      const name = String(req.query.name || "").trim();
+      if (!/^places\/[A-Za-z0-9_-]{4,200}\/photos\/[A-Za-z0-9_-]{4,300}$/.test(name)) {
+        res.status(400).send("Invalid photo resource name");
+        return;
+      }
+      const rawPx = Number(req.query.maxWidthPx) || 640;
+      const maxWidthPx = Math.max(64, Math.min(1200, Math.round(rawPx)));
       const url = `https://places.googleapis.com/v1/${name}/media?maxWidthPx=${maxWidthPx}&key=${PLACES_API_KEY}`;
       const photoResp = await fetch(url);
       if (!photoResp.ok) {
@@ -2449,6 +3900,11 @@ Rules: ONLY include facts and email addresses actually verified in search result
   });
   app2.get("/api/places/details", async (req, res) => {
     try {
+      const clientIp = getClientIp(req);
+      if (!checkBurstLimit(`places_details:${clientIp}`, 45, 60 * 1e3)) {
+        res.status(429).json({ error: "Details rate limit reached." });
+        return;
+      }
       const placeId = String(req.query.placeId || "").trim();
       if (!placeId) {
         res.status(400).json({ error: "placeId is required" });
@@ -2458,7 +3914,7 @@ Rules: ONLY include facts and email addresses actually verified in search result
         const rest = placeId.slice(4);
         const firstColon = rest.indexOf(":");
         const coordsPart = firstColon >= 0 ? rest.slice(0, firstColon) : rest;
-        const label = firstColon >= 0 ? rest.slice(firstColon + 1) : "";
+        const label = firstColon >= 0 ? rest.slice(firstColon + 1, firstColon + 200) : "";
         const [latStr, lngStr] = coordsPart.split(",");
         const lat = Number(latStr);
         const lng = Number(lngStr);
@@ -2477,6 +3933,10 @@ Rules: ONLY include facts and email addresses actually verified in search result
           return;
         }
       }
+      if (!/^[A-Za-z0-9_-]{4,256}$/.test(placeId)) {
+        res.status(400).json({ error: "Invalid placeId format." });
+        return;
+      }
       const response = await fetch(
         `https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`,
         {
@@ -2492,82 +3952,608 @@ Rules: ONLY include facts and email addresses actually verified in search result
       res.status(500).json({ error: String(err) });
     }
   });
+  const SOCIAL_ONLY_HOSTS = [
+    "instagram.com",
+    "instagr.am",
+    "facebook.com",
+    "fb.com",
+    "fb.me",
+    "linktr.ee",
+    "bio.link",
+    "beacons.ai",
+    "linkin.bio",
+    "taplink.cc",
+    "campsite.bio",
+    "wa.me",
+    "api.whatsapp.com",
+    "chat.whatsapp.com",
+    "whatsapp.com",
+    "youtube.com",
+    "youtu.be",
+    "linkedin.com",
+    "x.com",
+    "twitter.com",
+    "tiktok.com",
+    "threads.net",
+    "threads.com",
+    "pinterest.com",
+    "pin.it",
+    "snapchat.com",
+    "t.me",
+    "telegram.me",
+    "telegram.org",
+    "justdial.com",
+    "indiamart.com",
+    "sulekha.com",
+    "yelp.com"
+  ];
+  const isSocialOnlyWebsiteUrl = (url) => {
+    if (!url || !url.trim()) return false;
+    try {
+      const normalized = url.trim().startsWith("http") ? url.trim() : `https://${url.trim()}`;
+      const parsed = new URL(normalized);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      return SOCIAL_ONLY_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+    } catch {
+      return false;
+    }
+  };
+  const isOfficialWebsiteUrl = (url) => {
+    if (!url || !url.trim()) return false;
+    try {
+      const normalized = url.trim().startsWith("http") ? url.trim() : `https://${url.trim()}`;
+      const parsed = new URL(normalized);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      if (SOCIAL_ONLY_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const sanitizePreScanTargets = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    const allowed = /* @__PURE__ */ new Set([
+      "has_email",
+      "no_website",
+      "social_only_website",
+      "no_gmb",
+      "no_bing_places",
+      "no_phone",
+      "no_email"
+    ]);
+    const out = [];
+    for (const item of raw) {
+      if (typeof item === "string" && allowed.has(item)) {
+        const typed = item;
+        if (!out.includes(typed)) out.push(typed);
+      }
+    }
+    return out;
+  };
   app2.post("/api/places/search-text", async (req, res) => {
     try {
-      const { textQuery, locationBias, locationRestriction, includedType, minRating, openNow, maxResultCount } = req.body || {};
-      const requestBody = {
-        textQuery: String(textQuery || "local business").trim(),
-        maxResultCount: Math.min(Number(maxResultCount) || 10, 20),
+      const verifiedUser = await verifyFirebaseBearerToken(req);
+      if (!verifiedUser) {
+        res.status(401).json({ error: "Sign in with Google required for business scan." });
+        return;
+      }
+      const {
+        searchToken,
+        textQuery,
+        locationBias,
+        locationRestriction,
+        includedType,
+        minRating,
+        openNow,
+        maxResultCount,
+        targetCriteria,
+        targetMatchMode
+      } = req.body || {};
+      const uid = verifiedUser.uid;
+      const isPaidUser = Boolean(await getActiveSubscriptionAsync(uid, verifiedUser.idToken));
+      const tokenOk = verifySearchTokenForUid(searchToken, uid, { consume: true, scope: "places_text" });
+      if (!tokenOk) {
+        res.status(403).json({ error: "Valid single-use search authorization token is required." });
+        return;
+      }
+      const placesRateLimit = isPaidUser ? enforceMultiWindowLimit([
+        {
+          key: `places_text_paid_min:${uid}`,
+          max: PAID_SEARCH_PER_MINUTE_LIMIT + 2,
+          windowMs: MINUTE_MS,
+          label: "minute"
+        },
+        {
+          key: `places_text_paid_hr:${uid}`,
+          max: PAID_SEARCH_HOURLY_LIMIT + 5,
+          windowMs: SEARCH_WINDOW_MS,
+          label: "hour"
+        }
+      ]) : checkBurstLimitWithRetry(`places_text:${uid}`, 12, SEARCH_WINDOW_MS);
+      if (!placesRateLimit.allowed) {
+        res.setHeader("Retry-After", String(placesRateLimit.retryAfterSeconds));
+        res.status(429).json({
+          rateLimited: true,
+          retryAfterSeconds: placesRateLimit.retryAfterSeconds,
+          error: isPaidUser ? `Search fair-use pace limit reached. Please try again in ${formatRetryWait(placesRateLimit.retryAfterSeconds)}.` : "Search temporarily paused due to high scan activity."
+        });
+        return;
+      }
+      const activeTargets = isPaidUser ? sanitizePreScanTargets(targetCriteria) : [];
+      const matchMode = targetMatchMode === "all" ? "all" : "any";
+      const requestedMax = Math.max(1, Number(maxResultCount) || 10);
+      const maxCap = isPaidUser ? 60 : 10;
+      const targetTotal = Math.min(requestedMax, maxCap);
+      const fetchPoolSize = isPaidUser && activeTargets.length > 0 ? 60 : targetTotal;
+      const pageSize = Math.min(fetchPoolSize, 20);
+      const maxPages = isPaidUser ? Math.ceil(fetchPoolSize / 20) : 1;
+      const baseBody = {
+        textQuery: String(textQuery || "local business").trim().slice(0, 140),
+        pageSize,
         languageCode: "en"
       };
-      if (includedType) requestBody.includedType = includedType;
-      if (minRating) requestBody.minRating = Number(minRating);
-      if (openNow) requestBody.openNow = Boolean(openNow);
-      if (locationBias) requestBody.locationBias = locationBias;
-      if (locationRestriction) requestBody.locationRestriction = locationRestriction;
-      const response = await fetch("https://places.googleapis.com/v1/places:searchText", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Goog-Api-Key": PLACES_API_KEY,
-          "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,places.location,places.viewport,places.rating,places.userRatingCount,places.websiteUri,places.nationalPhoneNumber,places.internationalPhoneNumber,places.regularOpeningHours,places.photos,places.primaryType,places.types,places.googleMapsUri,places.businessStatus"
-        },
-        body: JSON.stringify(requestBody)
+      if (includedType && typeof includedType === "string") baseBody.includedType = includedType.slice(0, 60);
+      if (minRating) baseBody.minRating = Math.max(1, Math.min(5, Number(minRating)));
+      if (openNow) baseBody.openNow = Boolean(openNow);
+      if (locationBias) baseBody.locationBias = locationBias;
+      if (locationRestriction) baseBody.locationRestriction = locationRestriction;
+      const fieldMask = "places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,places.location,places.viewport,places.rating,places.userRatingCount,places.websiteUri,places.nationalPhoneNumber,places.internationalPhoneNumber,places.regularOpeningHours,places.photos,places.primaryType,places.types,places.googleMapsUri,places.businessStatus,nextPageToken";
+      const allPlaces = [];
+      const seenPlaceIds = /* @__PURE__ */ new Set();
+      let nextPageToken;
+      for (let page = 0; page < maxPages && allPlaces.length < fetchPoolSize; page++) {
+        const reqBody = nextPageToken ? { ...baseBody, pageToken: nextPageToken } : baseBody;
+        const response = await fetch("https://places.googleapis.com/v1/places:searchText", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": PLACES_API_KEY,
+            "X-Goog-FieldMask": fieldMask
+          },
+          body: JSON.stringify(reqBody)
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          if (allPlaces.length === 0) {
+            res.status(response.status).json(data);
+            return;
+          }
+          break;
+        }
+        const batch = Array.isArray(data?.places) ? data.places : [];
+        for (const p of batch) {
+          const pid = typeof p.id === "string" ? p.id : "";
+          if (pid && seenPlaceIds.has(pid)) continue;
+          if (pid) seenPlaceIds.add(pid);
+          allPlaces.push(p);
+        }
+        nextPageToken = typeof data?.nextPageToken === "string" ? data.nextPageToken : void 0;
+        if (!nextPageToken || batch.length === 0) break;
+      }
+      const knownGmbNames = allPlaces.map((p) => {
+        const dn = p.displayName;
+        return typeof dn === "string" ? dn : dn?.text || "";
+      }).filter((n) => n.trim().length > 1);
+      const excludeGooglePlacesBecauseNoGmb = matchMode === "all" && activeTargets.includes("no_gmb") || activeTargets.length === 1 && activeTargets[0] === "no_gmb";
+      const wantsScrapedEmails = !excludeGooglePlacesBecauseNoGmb && activeTargets.includes("has_email");
+      if (wantsScrapedEmails) {
+        const scrapeCandidates = allPlaces.filter((place) => {
+          const site = typeof place.websiteUri === "string" ? place.websiteUri.trim() : "";
+          if (!site) return false;
+          if (matchMode === "all") {
+            const natPhone = typeof place.nationalPhoneNumber === "string" ? place.nationalPhoneNumber.trim() : "";
+            const intlPhone = typeof place.internationalPhoneNumber === "string" ? place.internationalPhoneNumber.trim() : "";
+            if (activeTargets.includes("no_phone") && Boolean(natPhone || intlPhone)) {
+              return false;
+            }
+            if (activeTargets.includes("no_website") && isOfficialWebsiteUrl(site)) {
+              return false;
+            }
+            if (activeTargets.includes("social_only_website") && !isSocialOnlyWebsiteUrl(site)) {
+              return false;
+            }
+          }
+          return true;
+        }).slice(0, 30);
+        await runWithConcurrency(scrapeCandidates, 6, async (place) => {
+          const site = typeof place.websiteUri === "string" ? place.websiteUri.trim() : "";
+          if (!site) return;
+          const scraped = await scrapeEmailsForWebsiteUrl(site, {
+            timeoutMs: 3e3,
+            maxSubpages: 2
+          });
+          if (scraped.emails.length > 0) {
+            place.scrapedEmails = scraped.emails;
+            place.scrapedSocials = scraped.socials;
+            place.scrapedWebsiteReachable = scraped.reachable;
+            if (scraped.ownerName) place.scrapedOwnerName = scraped.ownerName;
+            if (scraped.ownerRole) place.scrapedOwnerRole = scraped.ownerRole;
+          }
+        });
+      }
+      const filteredPlaces = excludeGooglePlacesBecauseNoGmb ? [] : activeTargets.length === 0 ? allPlaces : allPlaces.filter((place) => {
+        const websiteUri = typeof place.websiteUri === "string" ? place.websiteUri : null;
+        const natPhone = typeof place.nationalPhoneNumber === "string" ? place.nationalPhoneNumber.trim() : "";
+        const intlPhone = typeof place.internationalPhoneNumber === "string" ? place.internationalPhoneNumber.trim() : "";
+        const hasPhone = Boolean(natPhone || intlPhone);
+        const hasOfficialSite = isOfficialWebsiteUrl(websiteUri);
+        const hasSocialOnlySite = isSocialOnlyWebsiteUrl(websiteUri);
+        const scrapedEmails = Array.isArray(place.scrapedEmails) ? place.scrapedEmails : [];
+        const hasScrapedEmail = scrapedEmails.length > 0;
+        if (matchMode === "all") {
+          if (activeTargets.includes("has_email") && !hasScrapedEmail) {
+            return false;
+          }
+          if (activeTargets.includes("no_website") && hasOfficialSite) {
+            return false;
+          }
+          if (activeTargets.includes("social_only_website") && !hasSocialOnlySite) {
+            return false;
+          }
+          if (activeTargets.includes("no_phone") && hasPhone) {
+            return false;
+          }
+          return true;
+        }
+        if (activeTargets.includes("no_email") || activeTargets.includes("no_bing_places")) {
+          return true;
+        }
+        return activeTargets.some((target) => {
+          if (target === "has_email") return hasScrapedEmail;
+          if (target === "no_website") return !hasOfficialSite;
+          if (target === "social_only_website") return hasSocialOnlySite;
+          if (target === "no_gmb") return false;
+          if (target === "no_phone") return !hasPhone;
+          return true;
+        });
       });
-      const data = await response.json();
-      res.json(data);
+      res.json({ places: filteredPlaces.slice(0, targetTotal), knownGmbNames });
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }
   });
   app2.post("/api/search/multi-engine", async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
-    const { uid, searchToken, query, locationLabel, lat, lng, tzOffsetMinutes } = req.body;
-    const resolvedUid = verifiedUser?.uid || (typeof uid === "string" ? uid.trim() : "");
-    const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
-    if (!consumeValidSearchToken(searchToken)) {
-      const rateKey = resolvedUid ? `uid:${resolvedUid}` : `ip:${getClientIp(req)}`;
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in with Google required to run a search." });
+      return;
+    }
+    const {
+      searchToken,
+      query,
+      locationLabel,
+      lat,
+      lng,
+      radiusMeters,
+      tzOffsetMinutes,
+      maxResultCount,
+      targetCriteria,
+      targetMatchMode,
+      socialProfileSources,
+      onlySocialProfiles
+    } = req.body;
+    const ALLOWED_SOCIAL_PLATFORMS = /* @__PURE__ */ new Set([
+      "instagram",
+      "facebook",
+      "linkedin"
+    ]);
+    const selectedSocialProfiles = Array.isArray(
+      socialProfileSources
+    ) ? Array.from(
+      new Set(
+        socialProfileSources.filter(
+          (p) => typeof p === "string" && ALLOWED_SOCIAL_PLATFORMS.has(p)
+        )
+      )
+    ) : [];
+    const onlySocialMode = Boolean(onlySocialProfiles) && selectedSocialProfiles.length > 0;
+    const resolvedUid = verifiedUser.uid;
+    const isPaidUser = Boolean(await getActiveSubscriptionAsync(resolvedUid, verifiedUser.idToken));
+    const activeTargets = isPaidUser ? sanitizePreScanTargets(targetCriteria) : [];
+    const matchMode = targetMatchMode === "all" ? "all" : "any";
+    const targetMaxLeads = isPaidUser ? Math.min(Math.max(10, Number(maxResultCount) || 85), 100) : 10;
+    if (!verifySearchTokenForUid(searchToken, resolvedUid, { consume: true, scope: "search" })) {
+      const tzNorm = normalizeTzOffsetMinutes(tzOffsetMinutes);
+      const cookieQuota = readSignedQuotaCookie(req, resolvedUid);
+      const fsQuota = await getUserQuotaFromFirestore(resolvedUid, verifiedUser.idToken);
+      const now = Date.now();
+      const mergedHint = (() => {
+        if (!fsQuota || !fsQuota.exists) return cookieQuota;
+        const base = cookieQuota ? { ...cookieQuota } : {
+          uid: resolvedUid,
+          dailyCount: 0,
+          lastResetAtMs: now,
+          nextResetAtMs: fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+        };
+        if (!isPaidUser && fsQuota.freeSearchesUsed > 0 && (fsQuota.freeQuotaResetAtMs === null || fsQuota.freeQuotaResetAtMs > now)) {
+          base.dailyCount = Math.max(base.dailyCount, fsQuota.freeSearchesUsed);
+          base.nextResetAtMs = Math.max(
+            base.nextResetAtMs,
+            fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+          );
+        }
+        if (isPaidUser && fsQuota.paidSearchesUsed > 0 && (fsQuota.paidQuotaResetAtMs === null || fsQuota.paidQuotaResetAtMs > now)) {
+          base.paidDailyCount = Math.max(base.paidDailyCount ?? 0, fsQuota.paidSearchesUsed);
+          base.paidNextResetAtMs = Math.max(
+            base.paidNextResetAtMs ?? 0,
+            fsQuota.paidQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+          );
+        }
+        return base;
+      })();
       const limitCheck = consumeSearchRateLimit(
-        rateKey,
+        `uid:${resolvedUid}`,
         isPaidUser,
-        normalizeTzOffsetMinutes(tzOffsetMinutes)
+        tzNorm,
+        resolvedUid,
+        getClientIp(req),
+        mergedHint
       );
+      if (isPaidUser && limitCheck.allowed && typeof limitCheck.paidSearchesUsed === "number") {
+        setSignedQuotaCookie(res, req, {
+          uid: resolvedUid,
+          dailyCount: cookieQuota?.dailyCount ?? 0,
+          lastResetAtMs: limitCheck.lastResetAtMs,
+          nextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          lastSearchAtMs: limitCheck.lastSearchAtMs,
+          paidDailyCount: limitCheck.paidSearchesUsed,
+          paidNextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          paidHourlyTsSec: limitCheck.paidHourlyTsSec ?? []
+        });
+        await syncUserPaidQuotaToFirestore({
+          uid: resolvedUid,
+          email: verifiedUser.rawEmail || verifiedUser.email,
+          displayName: verifiedUser.displayName,
+          paidSearchesUsed: limitCheck.paidSearchesUsed,
+          nextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          idToken: verifiedUser.idToken,
+          fsState: fsQuota
+        });
+      }
       if (!limitCheck.allowed) {
+        res.setHeader("Retry-After", String(Math.max(1, limitCheck.retryAfterSeconds)));
         res.status(429).json({
           ok: false,
           dailyLimitReached: Boolean(limitCheck.dailyLimitReached),
+          paidFairUseLimitReached: Boolean(limitCheck.paidFairUseLimitReached),
           rateLimited: !limitCheck.dailyLimitReached,
           retryAfterSeconds: limitCheck.retryAfterSeconds,
           nextResetAt: limitCheck.nextResetAt,
           freeSearchesUsed: limitCheck.freeSearchesUsed,
           freeSearchesRemaining: limitCheck.freeSearchesRemaining,
-          error: limitCheck.dailyLimitReached ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now." : "Search temporarily paused due to high scan activity. Please try again in a few minutes."
+          error: limitCheck.error || (limitCheck.dailyLimitReached ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now." : "Search temporarily paused due to high scan activity. Please try again in a few minutes.")
+        });
+        return;
+      }
+    } else if (isPaidUser) {
+      const multiBurst = enforceMultiWindowLimit([
+        {
+          key: `multi_engine_paid_min:${resolvedUid}`,
+          max: PAID_SEARCH_PER_MINUTE_LIMIT + 2,
+          windowMs: MINUTE_MS,
+          label: "minute"
+        },
+        {
+          key: `multi_engine_paid_hr:${resolvedUid}`,
+          max: PAID_SEARCH_HOURLY_LIMIT + 5,
+          windowMs: SEARCH_WINDOW_MS,
+          label: "hour"
+        }
+      ]);
+      if (!multiBurst.allowed) {
+        res.setHeader("Retry-After", String(multiBurst.retryAfterSeconds));
+        res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: multiBurst.retryAfterSeconds,
+          error: `Search fair-use pace limit reached. Please try again in ${formatRetryWait(multiBurst.retryAfterSeconds)}.`
         });
         return;
       }
     }
-    const trimmedQuery = (query || "").trim();
-    const trimmedLoc = (locationLabel || "").trim();
+    const trimmedQuery = (query || "").trim().slice(0, 120);
+    const trimmedLoc = (locationLabel || "").trim().slice(0, 120);
     if (!trimmedQuery) {
       res.status(400).json({ ok: false, error: "Search query is required." });
       return;
     }
+    const decodeHtmlText = (raw) => raw.replace(/<[^>]+>/g, " ").replace(/&amp;/gi, "&").replace(/&#39;|&#x27;/gi, "'").replace(/&quot;/gi, '"').replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&middot;|&#8226;|&bull;/gi, "\xB7").replace(/&ndash;|&mdash;/gi, "-").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim();
+    const decodeBingClickUrl = (rawUrl) => {
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.hostname.toLowerCase().endsWith("bing.com") && parsed.pathname.startsWith("/ck/")) {
+          const uParam = parsed.searchParams.get("u");
+          if (uParam && uParam.startsWith("a1") && uParam.length > 4) {
+            const b64 = uParam.slice(2).replace(/-/g, "+").replace(/_/g, "/");
+            const decoded = Buffer.from(b64, "base64").toString("utf8").trim();
+            if (validatePublicHttpUrl(decoded)) {
+              return decoded;
+            }
+          }
+        }
+      } catch {
+      }
+      return rawUrl;
+    };
+    const parseSocialProfileUrl = (rawUrl) => {
+      if (!rawUrl || typeof rawUrl !== "string") return null;
+      const decodedUrl = decodeBingClickUrl(rawUrl.trim());
+      const valid = validatePublicHttpUrl(decodedUrl);
+      if (!valid) return null;
+      const host = valid.hostname.toLowerCase().replace(/^www\./, "");
+      const segments = valid.pathname.split("/").map((s) => s.trim()).filter(Boolean);
+      if (host === "instagram.com" || host.endsWith(".instagram.com") || host === "instagr.am") {
+        const seg0 = (segments[0] || "").toLowerCase();
+        const blockedIg = /* @__PURE__ */ new Set([
+          "p",
+          "reel",
+          "reels",
+          "stories",
+          "explore",
+          "tags",
+          "accounts",
+          "directory",
+          "about",
+          "legal",
+          "tv",
+          "channel",
+          "api",
+          "direct",
+          "developer",
+          "blog",
+          "press",
+          "privacy",
+          "terms",
+          "lite",
+          "download",
+          "popular"
+        ]);
+        if (!seg0 || blockedIg.has(seg0) || !/^[a-z0-9._]{2,35}$/i.test(seg0)) {
+          return null;
+        }
+        const canonical = `https://www.instagram.com/${seg0}/`;
+        if (!validatePublicHttpUrl(canonical)) return null;
+        return {
+          platform: "instagram",
+          canonicalUrl: canonical,
+          handle: `@${seg0}`,
+          isPerson: false
+        };
+      }
+      if (host === "facebook.com" || host.endsWith(".facebook.com") || host === "fb.com" || host === "fb.me") {
+        let slug = segments[0] || "";
+        if ((slug.toLowerCase() === "pg" || slug.toLowerCase() === "pages") && segments[1]) {
+          slug = segments[1];
+        }
+        const lowerSlug = slug.toLowerCase();
+        const blockedFb = /* @__PURE__ */ new Set([
+          "posts",
+          "videos",
+          "photos",
+          "groups",
+          "events",
+          "watch",
+          "reel",
+          "reels",
+          "share",
+          "sharer",
+          "sharer.php",
+          "hashtag",
+          "login",
+          "help",
+          "policies",
+          "privacy",
+          "marketplace",
+          "gaming",
+          "public",
+          "people",
+          "search",
+          "story.php",
+          "permalink.php",
+          "profile.php",
+          "dialog",
+          "plugins",
+          "business",
+          "ads",
+          "developers",
+          "about",
+          "terms",
+          "legal",
+          "directory",
+          "media"
+        ]);
+        if (!slug || blockedFb.has(lowerSlug) || lowerSlug.endsWith(".php") || slug.length < 2 || slug.length > 65) {
+          return null;
+        }
+        const canonical = `https://www.facebook.com/${slug}/`;
+        if (!validatePublicHttpUrl(canonical)) return null;
+        return {
+          platform: "facebook",
+          canonicalUrl: canonical,
+          handle: `@${slug}`,
+          isPerson: false
+        };
+      }
+      if (host === "linkedin.com" || host.endsWith(".linkedin.com")) {
+        const seg0 = (segments[0] || "").toLowerCase();
+        const seg1 = segments[1] || "";
+        if ((seg0 === "in" || seg0 === "company") && seg1 && seg1.toLowerCase() !== "dir" && seg1.length >= 2 && seg1.length <= 80) {
+          const canonical = `https://www.linkedin.com/${seg0}/${seg1}/`;
+          if (!validatePublicHttpUrl(canonical)) return null;
+          return {
+            platform: "linkedin",
+            canonicalUrl: canonical,
+            handle: `${seg0}/${seg1}`,
+            isPerson: seg0 === "in"
+          };
+        }
+        return null;
+      }
+      return null;
+    };
     const collected = [];
-    const seenNames = /* @__PURE__ */ new Set();
+    const byNormName = /* @__PURE__ */ new Map();
+    const bingMatchedNameSet = /* @__PURE__ */ new Set();
     const addCandidate = (item) => {
-      const cleanName = (item.name || "").trim();
-      if (!cleanName || cleanName.length < 2) return;
+      const cleanName = (item.name || "").replace(/\s+/g, " ").trim();
+      if (!cleanName || cleanName.length < 2 || cleanName.length > 95) return;
       const norm = cleanName.toLowerCase().replace(/[^a-z0-9]/g, "");
-      if (!norm || seenNames.has(norm)) return;
-      seenNames.add(norm);
+      if (!norm || norm.length < 2) return;
+      if (item.hasBingPlaces) {
+        bingMatchedNameSet.add(cleanName);
+      }
+      const existingIdx = byNormName.get(norm);
+      if (existingIdx !== void 0) {
+        const cur = collected[existingIdx];
+        collected[existingIdx] = {
+          ...cur,
+          phone: cur.phone || item.phone || null,
+          website: cur.website || item.website || null,
+          email: cur.email || item.email || null,
+          ownerEmail: cur.ownerEmail || item.ownerEmail || null,
+          ownerName: cur.ownerName || item.ownerName || null,
+          ownerRole: cur.ownerRole || item.ownerRole || null,
+          lat: cur.lat ?? item.lat ?? null,
+          lng: cur.lng ?? item.lng ?? null,
+          hasBingPlaces: Boolean(cur.hasBingPlaces || item.hasBingPlaces),
+          socialProfilePlatform: cur.socialProfilePlatform || item.socialProfilePlatform || null,
+          socialProfileUrl: cur.socialProfileUrl || item.socialProfileUrl || null,
+          socialHandle: cur.socialHandle || item.socialHandle || null
+        };
+        return;
+      }
+      byNormName.set(norm, collected.length);
       collected.push({ ...item, name: cleanName });
     };
+    const clampedRadius = Math.max(
+      1500,
+      Math.min(2e4, Number(radiusMeters) || 8e3)
+    );
     let searchGroundingLimited = Date.now() < googleSearchCooldownUntil;
     const geminiDiscoveryTask = async () => {
       if (!ai || Date.now() < googleSearchCooldownUntil) return;
       try {
-        const prompt = `Search across Bing Maps, Google Web Search, YellowPages, Justdial, Yelp, and local business directories for up to 8 real "${trimmedQuery}" businesses in "${trimmedLoc || "nearby area"}".
-Focus especially on finding local businesses, their owners/founders if listed, public contact emails, phone numbers, addresses, and whether they have an official website or not.
+        const geminiCount = isPaidUser ? 30 : 8;
+        const targetDescriptions = {
+          has_email: "businesses that have a real, publicly verifiable contact email address",
+          no_website: "businesses that have NO official website (missing website or only Instagram/Facebook/Justdial)",
+          social_only_website: "businesses whose website field links ONLY to a social media page (Instagram, Facebook, WhatsApp, Linktree, YouTube, LinkedIn, TikTok, or X/Twitter) instead of an official domain website",
+          no_gmb: "local businesses listed on Justdial, Sulekha, IndiaMART, YellowPages, Facebook, Instagram, or OpenStreetMap that do NOT have a Google Business Profile / Google Maps listing yet",
+          no_bing_places: "local businesses that are NOT listed on Bing Places / Bing Maps yet",
+          no_phone: "businesses that have NO public phone number listed",
+          no_email: "businesses that have NO public contact email listed"
+        };
+        const targetGuidance = activeTargets.length > 0 ? `TARGETING PRIORITY (${matchMode === "all" ? "MUST satisfy ALL" : "match ANY of these"}): Focus specifically on ${activeTargets.map((t) => targetDescriptions[t]).join(matchMode === "all" ? " AND " : " OR ")}.
+` : "";
+        const socialNamesMap = {
+          instagram: "Instagram business profiles (instagram.com/<handle>)",
+          facebook: "Facebook business pages (facebook.com/<page>)",
+          linkedin: "LinkedIn company pages & founder profiles (linkedin.com/company/<slug> or linkedin.com/in/<slug>)"
+        };
+        const socialOnlyPrompt = `Search publicly indexed ${selectedSocialProfiles.map((p) => socialNamesMap[p]).join(", ")} for up to ${geminiCount} real "${trimmedQuery}" businesses or founders in "${trimmedLoc || "nearby area"}".
+` + targetGuidance + `Return ONLY real, publicly indexed profiles with their exact canonical profile URL in "sourceUrl" (and in "website" if they have no separate official website), plus any publicly visible bio email, phone number, owner/founder name, and handle.
 Return ONLY a JSON array of objects:
 [
   {
@@ -2577,6 +4563,26 @@ Return ONLY a JSON array of objects:
     "phone": string | null,
     "website": string | null,
     "ownerName": string | null,
+    "ownerRole": string | null,
+    "ownerEmail": string | null,
+    "email": string | null,
+    "sourceEngine": "Instagram Profile" | "Facebook Page" | "LinkedIn Profile" | "LinkedIn Company",
+    "sourceUrl": string
+  }
+]
+Never invent handles, URLs, phone numbers, or emails. Set fields to null if not publicly visible.`;
+        const generalPrompt = `Search across Justdial, Sulekha, IndiaMART, YellowPages, Yelp, Facebook Pages, Instagram, LinkedIn, Bing Maps, and local directories for up to ${geminiCount} real "${trimmedQuery}" businesses in "${trimmedLoc || "nearby area"}".
+` + targetGuidance + `Focus especially on finding real local businesses (including smaller neighborhood businesses missing from Google Maps or Bing Places), their owners/founders if listed, public contact emails, phone numbers, addresses, and websites or social links.
+Return ONLY a JSON array of objects:
+[
+  {
+    "name": string,
+    "category": string,
+    "address": string,
+    "phone": string | null,
+    "website": string | null,
+    "ownerName": string | null,
+    "ownerRole": string | null,
     "ownerEmail": string | null,
     "email": string | null,
     "rating": number | null,
@@ -2588,7 +4594,7 @@ Return ONLY a JSON array of objects:
 Never invent businesses, phone numbers, or emails. Set website/email/ownerName to null if not publicly verified.`;
         const gRes = await ai.models.generateContent({
           model: "gemini-4-hydrogen",
-          contents: prompt,
+          contents: onlySocialMode ? socialOnlyPrompt : generalPrompt,
           config: {
             tools: [{ googleSearch: {} }]
           }
@@ -2596,7 +4602,20 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
         const parsed = extractJsonArrayFromText(gRes.text ?? "");
         parsed.forEach((entry) => {
           if (entry && typeof entry.name === "string") {
-            addCandidate(entry);
+            const parsedSocial = parseSocialProfileUrl(entry.socialProfileUrl) || parseSocialProfileUrl(entry.sourceUrl) || parseSocialProfileUrl(entry.website);
+            if (onlySocialMode && (!parsedSocial || !selectedSocialProfiles.includes(parsedSocial.platform))) {
+              return;
+            }
+            addCandidate({
+              ...entry,
+              website: entry.website || parsedSocial?.canonicalUrl || null,
+              sourceUrl: parsedSocial?.canonicalUrl || entry.sourceUrl || null,
+              socialProfilePlatform: parsedSocial?.platform ?? null,
+              socialProfileUrl: parsedSocial?.canonicalUrl ?? null,
+              socialHandle: parsedSocial?.handle ?? null,
+              sourceEngine: parsedSocial ? parsedSocial.platform === "instagram" ? "Instagram Profile" : parsedSocial.platform === "facebook" ? "Facebook Page" : parsedSocial.isPerson ? "LinkedIn Profile" : "LinkedIn Company" : entry.sourceEngine,
+              hasBingPlaces: typeof entry.sourceEngine === "string" && entry.sourceEngine.toLowerCase().includes("bing")
+            });
           }
         });
       } catch (err) {
@@ -2606,12 +4625,148 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
         }
       }
     };
-    const osmTask = async () => {
+    const overpassTask = async () => {
+      if (typeof lat !== "number" || typeof lng !== "number" || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
       try {
+        const qLower = trimmedQuery.toLowerCase();
+        const tagClauses = [];
+        const addTag = (k, v) => {
+          tagClauses.push(
+            `node["${k}"="${v}"]["name"](around:${clampedRadius},${lat.toFixed(5)},${lng.toFixed(5)});`,
+            `way["${k}"="${v}"]["name"](around:${clampedRadius},${lat.toFixed(5)},${lng.toFixed(5)});`
+          );
+        };
+        if (/\b(dentist|dental)\b/.test(qLower)) {
+          addTag("amenity", "dentist");
+          addTag("healthcare", "dentist");
+        } else if (/\b(doctor|clinic|medical|hospital|physician)\b/.test(qLower)) {
+          addTag("amenity", "clinic");
+          addTag("amenity", "doctors");
+          addTag("healthcare", "clinic");
+        } else if (/\b(restaurant|food|dining|bistro|dhaba|biryani|pizza)\b/.test(qLower)) {
+          addTag("amenity", "restaurant");
+          addTag("amenity", "fast_food");
+        } else if (/\b(bakery|cafe|coffee|cake|sweet)\b/.test(qLower)) {
+          addTag("shop", "bakery");
+          addTag("amenity", "cafe");
+          addTag("shop", "confectionery");
+        } else if (/\b(salon|spa|beauty|parlour|parlor|barber|hair)\b/.test(qLower)) {
+          addTag("shop", "beauty");
+          addTag("shop", "hairdresser");
+        } else if (/\b(gym|fitness|yoga|crossfit)\b/.test(qLower)) {
+          addTag("leisure", "fitness_centre");
+          addTag("leisure", "sports_centre");
+        } else if (/\b(hotel|resort|lodge|stay|guest house|hostel)\b/.test(qLower)) {
+          addTag("tourism", "hotel");
+          addTag("tourism", "guest_house");
+        } else if (/\b(pharmacy|chemist|drugstore|medical store)\b/.test(qLower)) {
+          addTag("amenity", "pharmacy");
+        } else if (/\b(lawyer|attorney|advocate|law firm|legal)\b/.test(qLower)) {
+          addTag("office", "lawyer");
+        } else if (/\b(accountant|accounting|ca|tax|audit)\b/.test(qLower)) {
+          addTag("office", "accountant");
+          addTag("office", "tax_advisor");
+        } else if (/\b(real estate|property|broker|realtor)\b/.test(qLower)) {
+          addTag("office", "estate_agent");
+        } else if (/\b(auto|car|garage|mechanic|motor|tyre|tire)\b/.test(qLower)) {
+          addTag("shop", "car_repair");
+          addTag("shop", "car");
+        } else if (/\b(plumber|plumbing)\b/.test(qLower)) {
+          addTag("craft", "plumber");
+        } else if (/\b(electrician|electrical)\b/.test(qLower)) {
+          addTag("craft", "electrician");
+          addTag("shop", "electronics");
+        } else if (/\b(roof|roofing|contractor|builder|interior)\b/.test(qLower)) {
+          addTag("craft", "roofer");
+          addTag("office", "architect");
+          addTag("office", "company");
+        } else if (/\b(vet|veterinary|pet)\b/.test(qLower)) {
+          addTag("amenity", "veterinary");
+          addTag("shop", "pet");
+        } else if (/\b(clothing|boutique|apparel|fashion|garment|tailor)\b/.test(qLower)) {
+          addTag("shop", "clothes");
+          addTag("shop", "boutique");
+        } else if (/\b(florist|flower|event)\b/.test(qLower)) {
+          addTag("shop", "florist");
+        } else if (/\b(jewel|gold|diamond)\b/.test(qLower)) {
+          addTag("shop", "jewelry");
+        } else if (/\b(school|coaching|tuition|institute|academy)\b/.test(qLower)) {
+          addTag("amenity", "school");
+          addTag("amenity", "college");
+        } else if (/\b(hardware|paint|furniture|decor)\b/.test(qLower)) {
+          addTag("shop", "hardware");
+          addTag("shop", "furniture");
+        }
+        const safeRegexToken = trimmedQuery.replace(/[^a-zA-Z0-9\s]/g, " ").replace(/\s+/g, " ").trim().split(" ").filter((w) => w.length >= 3).slice(0, 2).join(".*");
+        if (safeRegexToken && safeRegexToken.length >= 3) {
+          tagClauses.push(
+            `node["name"~"${safeRegexToken}",i](around:${clampedRadius},${lat.toFixed(5)},${lng.toFixed(5)});`,
+            `way["name"~"${safeRegexToken}",i](around:${clampedRadius},${lat.toFixed(5)},${lng.toFixed(5)});`
+          );
+        }
+        if (tagClauses.length === 0) return;
+        const maxOverpass = isPaidUser ? 70 : 12;
+        const overpassQuery = `[out:json][timeout:6];(${tagClauses.slice(0, 8).join("")});out center ${maxOverpass};`;
+        const resp = await fetch("https://overpass-api.de/api/interpreter", {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)"
+          },
+          body: `data=${encodeURIComponent(overpassQuery)}`
+        });
+        if (!resp.ok) return;
+        const json = await resp.json();
+        const elements = Array.isArray(json?.elements) ? json.elements : [];
+        for (const el of elements) {
+          const tags = el.tags ?? {};
+          const name = (tags.name || "").trim();
+          if (!name) continue;
+          const elLat = typeof el.lat === "number" ? el.lat : el.center?.lat ?? null;
+          const elLng = typeof el.lon === "number" ? el.lon : el.center?.lon ?? null;
+          const addrParts = [
+            tags["addr:housenumber"],
+            tags["addr:street"],
+            tags["addr:suburb"] || tags["addr:neighbourhood"],
+            tags["addr:city"],
+            tags["addr:postcode"]
+          ].filter(Boolean);
+          const rawWebsite = tags.website || tags["contact:website"] || tags["contact:instagram"] || tags["contact:facebook"] || tags.facebook || tags.instagram || null;
+          addCandidate({
+            name,
+            category: tags.healthcare || tags.shop || tags.amenity || tags.office || tags.craft || tags.leisure || tags.tourism || trimmedQuery,
+            address: addrParts.length > 0 ? addrParts.join(", ") : trimmedLoc || "Local Area",
+            lat: typeof elLat === "number" && Number.isFinite(elLat) ? elLat : null,
+            lng: typeof elLng === "number" && Number.isFinite(elLng) ? elLng : null,
+            phone: tags.phone || tags["contact:phone"] || tags["contact:mobile"] || tags.mobile || null,
+            website: rawWebsite,
+            email: tags.email || tags["contact:email"] || null,
+            ownerName: tags.operator || tags.owner || null,
+            sourceEngine: "OpenStreetMap (Overpass)",
+            sourceUrl: elLat !== null && elLng !== null ? `https://www.openstreetmap.org/?mlat=${elLat}&mlon=${elLng}#map=17/${elLat}/${elLng}` : null,
+            hasBingPlaces: false
+          });
+        }
+      } catch {
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const osmTask = async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {
+        const osmLimit = isPaidUser ? 30 : 8;
         const osmUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
           `${trimmedQuery} ${trimmedLoc}`
-        )}&format=jsonv2&addressdetails=1&extratags=1&limit=6`;
+        )}&format=jsonv2&addressdetails=1&extratags=1&limit=${osmLimit}`;
         const r = await fetch(osmUrl, {
+          signal: controller.signal,
           headers: {
             "User-Agent": "LeadFind-AgencyScanner/1.0 (+https://vinebdigital.com)",
             Accept: "application/json"
@@ -2633,49 +4788,353 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
             lat: Number.isFinite(parsedLat) ? parsedLat : null,
             lng: Number.isFinite(parsedLng) ? parsedLng : null,
             phone: tags.phone || tags["contact:phone"] || null,
-            website: tags.website || tags["contact:website"] || null,
+            website: tags.website || tags["contact:website"] || tags["contact:instagram"] || tags["contact:facebook"] || null,
             email: tags.email || tags["contact:email"] || null,
             ownerName: tags.operator || null,
-            sourceEngine: "Bing / OpenStreetMap",
-            sourceUrl: `https://www.bing.com/maps?q=${encodeURIComponent(`${rawName} ${trimmedLoc}`)}`
+            sourceEngine: "OpenStreetMap",
+            sourceUrl: `https://www.bing.com/maps?q=${encodeURIComponent(`${rawName} ${trimmedLoc}`)}`,
+            hasBingPlaces: false
           });
         }
       } catch {
+      } finally {
+        clearTimeout(timer);
       }
     };
-    const ddgTask = async () => {
-      const ddg = await searchDuckDuckGoHtml(
-        `${trimmedQuery} ${trimmedLoc}`.trim()
+    const ddgDirectorySweepTask = async () => {
+      const ddgQueries = isPaidUser ? [
+        { q: `${trimmedQuery} ${trimmedLoc}`.trim(), tag: "DuckDuckGo Web" },
+        {
+          q: `${trimmedQuery} ${trimmedLoc} (justdial OR sulekha OR indiamart OR yellowpages OR yelp)`.trim(),
+          tag: "Business Directory"
+        },
+        {
+          q: `${trimmedQuery} ${trimmedLoc} (instagram.com OR facebook.com OR linktr.ee)`.trim(),
+          tag: "Social Profile"
+        },
+        {
+          q: `${trimmedQuery} ${trimmedLoc} email contact phone`.trim(),
+          tag: "Web Contact Sweep"
+        }
+      ] : [
+        { q: `${trimmedQuery} ${trimmedLoc}`.trim(), tag: "DuckDuckGo Web" },
+        {
+          q: `${trimmedQuery} ${trimmedLoc} (justdial OR sulekha OR yellowpages OR yelp)`.trim(),
+          tag: "Business Directory"
+        }
+      ];
+      const sweeps = await Promise.all(
+        ddgQueries.map(async (entry) => ({
+          tag: entry.tag,
+          res: await searchDuckDuckGoHtml(entry.q)
+        }))
       );
-      for (const r of ddg.results.slice(0, 6)) {
-        const cleanTitle = r.title.split("|")[0]?.split(" - ")[0]?.trim();
-        if (!cleanTitle || cleanTitle.length > 80 || /^(top\s+\d+|the\s+best\s+\d+|best\s+\d+|\d+\s+best)/i.test(cleanTitle)) {
-          continue;
+      for (const sweep of sweeps) {
+        const cap = isPaidUser ? 18 : 6;
+        for (const r of sweep.res.results.slice(0, cap)) {
+          const cleanTitle = r.title.split("|")[0]?.split(" - ")[0]?.split(" \u2014 ")[0]?.replace(/\s*\(@[^)]+\)\s*/g, "")?.trim();
+          if (!cleanTitle || cleanTitle.length < 3 || cleanTitle.length > 80 || /^(top\s+\d+|the\s+best\s+\d+|best\s+\d+|\d+\s+best|list\s+of|find\s+best|wikipedia)/i.test(
+            cleanTitle
+          )) {
+            continue;
+          }
+          const lowerUrl = r.url.toLowerCase();
+          if (lowerUrl.includes("yelp.com/search") || lowerUrl.includes("expertise.com") || lowerUrl.includes("threebestrated.") || lowerUrl.includes("opencare.com") || lowerUrl.includes("wikipedia.org") || lowerUrl.includes("reddit.com") || lowerUrl.includes("quora.com") || lowerUrl.includes("amazon.") || lowerUrl.includes("flipkart.")) {
+            continue;
+          }
+          const snippetEmail = extractSocialsAndEmail(`${r.snippet} ${r.url}`).emails[0] ?? null;
+          const phoneMatch = r.snippet.match(/(\+?\d[\d\s().-]{7,16}\d)/);
+          const ownerMatch = extractOwnerCandidateFromHtml(`${r.title} ${r.snippet}`);
+          let sourceLabel = sweep.tag;
+          if (lowerUrl.includes("justdial.")) sourceLabel = "Justdial Directory";
+          else if (lowerUrl.includes("sulekha.")) sourceLabel = "Sulekha Directory";
+          else if (lowerUrl.includes("indiamart.")) sourceLabel = "IndiaMART Directory";
+          else if (lowerUrl.includes("yellowpages.")) sourceLabel = "YellowPages Directory";
+          else if (lowerUrl.includes("yelp.")) sourceLabel = "Yelp Directory";
+          else if (lowerUrl.includes("instagram.")) sourceLabel = "Instagram Page";
+          else if (lowerUrl.includes("facebook.") || lowerUrl.includes("fb.com")) {
+            sourceLabel = "Facebook Page";
+          }
+          const isDirectoryAggregator = lowerUrl.includes("yelp.") || lowerUrl.includes("yellowpages.") || lowerUrl.includes("justdial.") || lowerUrl.includes("sulekha.") || lowerUrl.includes("indiamart.");
+          addCandidate({
+            name: cleanTitle,
+            category: trimmedQuery,
+            address: trimmedLoc || "Local Area",
+            phone: phoneMatch?.[1] ?? null,
+            website: isDirectoryAggregator ? null : r.url,
+            ownerName: ownerMatch.ownerName,
+            email: snippetEmail,
+            sourceEngine: sourceLabel,
+            sourceUrl: r.url,
+            hasBingPlaces: false
+          });
         }
-        const lowerUrl = r.url.toLowerCase();
-        if (lowerUrl.includes("yelp.com/search") || lowerUrl.includes("expertise.com") || lowerUrl.includes("threebestrated.") || lowerUrl.includes("opencare.com")) {
-          continue;
-        }
-        const snippetEmail = extractSocialsAndEmail(`${r.snippet} ${r.url}`).emails[0] ?? null;
-        const phoneMatch = r.snippet.match(/(\+?\d[\d\s().-]{7,16}\d)/);
-        const ownerMatch = extractOwnerCandidateFromHtml(`${r.title} ${r.snippet}`);
-        addCandidate({
-          name: cleanTitle,
-          category: trimmedQuery,
-          address: trimmedLoc || "Local Area",
-          phone: phoneMatch?.[1] ?? null,
-          website: lowerUrl.includes("yelp.") || lowerUrl.includes("facebook.") || lowerUrl.includes("yellowpages.") || lowerUrl.includes("justdial.") ? null : r.url,
-          ownerName: ownerMatch.ownerName,
-          email: snippetEmail,
-          sourceEngine: "DuckDuckGo Search",
-          sourceUrl: r.url
-        });
       }
     };
-    await Promise.all([geminiDiscoveryTask(), osmTask(), ddgTask()]);
+    const bingPlacesTask = async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {
+        const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(
+          `${trimmedQuery} ${trimmedLoc}`.trim()
+        )}&count=${isPaidUser ? 30 : 10}`;
+        const resp = await fetch(bingUrl, {
+          signal: controller.signal,
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            Accept: "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9"
+          }
+        });
+        if (!resp.ok) return;
+        const html = await resp.text();
+        const entityRegex = /class=["'][^"']*(?:lc_content|b_entityTitle|b_lLeft|b_localListItem)[^"']*["'][^>]*>([\s\S]{0,600}?)<\/(?:div|li|h2|h3|a)>/gi;
+        for (const m of html.matchAll(entityRegex)) {
+          const cleanText = m[1].replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+          const candidateTitle = cleanText.split("\xB7")[0]?.split("(")[0]?.trim();
+          if (candidateTitle && candidateTitle.length >= 3 && candidateTitle.length <= 70 && !/^(see more|directions|website|call|hours|reviews|bing maps)/i.test(candidateTitle)) {
+            bingMatchedNameSet.add(candidateTitle);
+          }
+        }
+        const algoRegex = /<li[^>]+class=["'][^"']*b_algo[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
+        let count = 0;
+        const cap = isPaidUser ? 24 : 8;
+        for (const m of html.matchAll(algoRegex)) {
+          if (count >= cap) break;
+          const block = m[1] || "";
+          const linkMatch = block.match(/<h2[^>]*>[\s\S]*?<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
+          if (!linkMatch) continue;
+          const rawUrl = linkMatch[1];
+          const rawTitle = linkMatch[2].replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, '"').trim();
+          const cleanTitle = rawTitle.split("|")[0]?.split(" - ")[0]?.trim();
+          if (!cleanTitle || cleanTitle.length < 3 || cleanTitle.length > 80 || /^(top\s+\d+|the\s+best\s+\d+|best\s+\d+|\d+\s+best|wikipedia)/i.test(cleanTitle)) {
+            continue;
+          }
+          const lowerUrl = rawUrl.toLowerCase();
+          if (lowerUrl.includes("wikipedia.org") || lowerUrl.includes("reddit.com") || lowerUrl.includes("quora.com") || lowerUrl.includes("yelp.com/search")) {
+            continue;
+          }
+          const snippetText = block.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+          const snippetEmail = extractSocialsAndEmail(`${snippetText} ${rawUrl}`).emails[0] ?? null;
+          const phoneMatch = snippetText.match(/(\+?\d[\d\s().-]{7,16}\d)/);
+          const ownerMatch = extractOwnerCandidateFromHtml(snippetText);
+          count++;
+          addCandidate({
+            name: cleanTitle,
+            category: trimmedQuery,
+            address: trimmedLoc || "Local Area",
+            phone: phoneMatch?.[1] ?? null,
+            website: lowerUrl.includes("yelp.") || lowerUrl.includes("justdial.") || lowerUrl.includes("sulekha.") || lowerUrl.includes("yellowpages.") ? null : rawUrl,
+            ownerName: ownerMatch.ownerName,
+            email: snippetEmail,
+            sourceEngine: "Bing Places / Web",
+            sourceUrl: rawUrl,
+            hasBingPlaces: true
+          });
+        }
+      } catch {
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const fetchBingOrganicResults = async (searchQ, maxCount) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {
+        const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(searchQ)}&count=${Math.min(
+          30,
+          Math.max(5, maxCount)
+        )}`;
+        const resp = await fetch(bingUrl, {
+          signal: controller.signal,
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            Accept: "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9"
+          }
+        });
+        if (!resp.ok) return [];
+        const html = await resp.text();
+        const items = [];
+        const algoRegex = /<li[^>]+class=["'][^"']*b_algo[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
+        for (const m of html.matchAll(algoRegex)) {
+          if (items.length >= maxCount) break;
+          const block = m[1] || "";
+          const linkMatch = block.match(
+            /<h2[^>]*>[\s\S]*?<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/i
+          );
+          if (!linkMatch) continue;
+          const resolvedUrl = decodeBingClickUrl(linkMatch[1]);
+          const title = decodeHtmlText(linkMatch[2] || "");
+          const snippet = decodeHtmlText(block);
+          if (resolvedUrl && title) {
+            items.push({ title, url: resolvedUrl, snippet });
+          }
+        }
+        return items;
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const socialProfileScraperTask = async () => {
+      if (selectedSocialProfiles.length === 0) return;
+      const locPart = trimmedLoc ? ` "${trimmedLoc}"` : "";
+      const locPlain = trimmedLoc ? ` ${trimmedLoc}` : "";
+      const perPlatformCap = isPaidUser ? 28 : 10;
+      const formatHandleFallback = (handle) => handle.replace(/^(@|in\/|company\/)/i, "").replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()).trim();
+      const ingestSocialHits = (expectedPlatform, hits) => {
+        let added = 0;
+        const seenCanonical = /* @__PURE__ */ new Set();
+        for (const hit of hits) {
+          if (added >= perPlatformCap) break;
+          const parsed = parseSocialProfileUrl(hit.url);
+          if (!parsed || parsed.platform !== expectedPlatform) continue;
+          if (seenCanonical.has(parsed.canonicalUrl)) continue;
+          seenCanonical.add(parsed.canonicalUrl);
+          const rawTitle = decodeHtmlText(hit.title || "");
+          const snippet = decodeHtmlText(hit.snippet || "");
+          const combined = `${rawTitle} ${snippet}`;
+          const extracted = extractSocialsAndEmail(combined);
+          const bioEmail = extracted.emails[0] ?? null;
+          const phoneMatch = combined.match(/(\+?\d[\d\s().-]{7,16}\d)/);
+          const ownerMatch = extractOwnerCandidateFromHtml(combined);
+          let displayName = "";
+          let ownerName = ownerMatch.ownerName || null;
+          let ownerRole = null;
+          if (expectedPlatform === "instagram") {
+            displayName = rawTitle.replace(/\s*[•·|–-]\s*Instagram.*$/i, "").replace(/\s*\(@[^)]+\)\s*/g, " ").replace(/\s+on Instagram.*$/i, "").trim();
+            if (!displayName || displayName.length < 2 || /^instagram$/i.test(displayName)) {
+              displayName = formatHandleFallback(parsed.handle);
+            }
+          } else if (expectedPlatform === "facebook") {
+            displayName = rawTitle.replace(/\s*[|–-]\s*Facebook.*$/i, "").replace(/\s*[|–-]\s*Home\s*$/i, "").split("|")[0].trim();
+            if (!displayName || displayName.length < 2 || /^facebook$/i.test(displayName)) {
+              displayName = formatHandleFallback(parsed.handle);
+            }
+          } else {
+            const stripped = rawTitle.replace(/\s*[|–-]\s*LinkedIn.*$/i, "").replace(/\s*:\s*Overview.*$/i, "").trim();
+            if (parsed.isPerson) {
+              const parts = stripped.split(/\s+[-–|]\s+/).map((p) => p.trim()).filter(Boolean);
+              const person = parts[0] || formatHandleFallback(parsed.handle);
+              const role = parts[1] || "Founder / Decision-Maker";
+              let company = parts[2] || "";
+              if (!company && /\bat\s+(.+)$/i.test(role)) {
+                company = role.match(/\bat\s+(.+)$/i)?.[1]?.trim() || "";
+              }
+              ownerName = person;
+              ownerRole = role.slice(0, 80);
+              displayName = company ? `${company} (${person})` : `${person} \u2014 ${role}`;
+            } else {
+              displayName = stripped.split("|")[0]?.trim() || formatHandleFallback(parsed.handle);
+            }
+          }
+          displayName = displayName.replace(/\s+/g, " ").trim().slice(0, 90);
+          if (!displayName || displayName.length < 2) continue;
+          const sourceEngine = expectedPlatform === "instagram" ? "Instagram Profile" : expectedPlatform === "facebook" ? "Facebook Page" : parsed.isPerson ? "LinkedIn Profile" : "LinkedIn Company";
+          added++;
+          addCandidate({
+            name: displayName,
+            category: trimmedQuery,
+            address: trimmedLoc || `${sourceEngine} (${parsed.handle})`,
+            phone: phoneMatch?.[1] ?? null,
+            website: parsed.canonicalUrl,
+            ownerName,
+            ownerRole,
+            ownerEmail: bioEmail,
+            email: bioEmail,
+            sourceEngine,
+            sourceUrl: parsed.canonicalUrl,
+            hasBingPlaces: false,
+            socialProfilePlatform: expectedPlatform,
+            socialProfileUrl: parsed.canonicalUrl,
+            socialHandle: parsed.handle
+          });
+        }
+      };
+      const platformJobs = selectedSocialProfiles.map(async (platform) => {
+        if (platform === "instagram") {
+          const queries = [
+            searchDuckDuckGoHtml(`site:instagram.com "${trimmedQuery}"${locPart}`),
+            fetchBingOrganicResults(
+              `site:instagram.com ${trimmedQuery}${locPlain}`,
+              isPaidUser ? 24 : 10
+            ),
+            ...isPaidUser ? [
+              searchDuckDuckGoHtml(
+                `site:instagram.com "${trimmedQuery}"${locPart} (email OR contact OR WhatsApp OR DM)`
+              )
+            ] : []
+          ];
+          const settled = await Promise.allSettled(queries);
+          const hits = [];
+          settled.forEach((s) => {
+            if (s.status !== "fulfilled") return;
+            const val = s.value;
+            if (Array.isArray(val)) hits.push(...val);
+            else if (val && Array.isArray(val.results)) hits.push(...val.results);
+          });
+          ingestSocialHits("instagram", hits);
+        } else if (platform === "facebook") {
+          const queries = [
+            searchDuckDuckGoHtml(`site:facebook.com "${trimmedQuery}"${locPart}`),
+            fetchBingOrganicResults(
+              `site:facebook.com ${trimmedQuery}${locPlain}`,
+              isPaidUser ? 24 : 10
+            ),
+            ...isPaidUser ? [
+              searchDuckDuckGoHtml(
+                `site:facebook.com "${trimmedQuery}"${locPart} (phone OR email OR WhatsApp OR contact)`
+              )
+            ] : []
+          ];
+          const settled = await Promise.allSettled(queries);
+          const hits = [];
+          settled.forEach((s) => {
+            if (s.status !== "fulfilled") return;
+            const val = s.value;
+            if (Array.isArray(val)) hits.push(...val);
+            else if (val && Array.isArray(val.results)) hits.push(...val.results);
+          });
+          ingestSocialHits("facebook", hits);
+        } else if (platform === "linkedin") {
+          const queries = [
+            searchDuckDuckGoHtml(`site:linkedin.com/in "${trimmedQuery}"${locPart}`),
+            searchDuckDuckGoHtml(`site:linkedin.com/company "${trimmedQuery}"${locPart}`),
+            fetchBingOrganicResults(
+              `site:linkedin.com ${trimmedQuery}${locPlain}`,
+              isPaidUser ? 24 : 10
+            )
+          ];
+          const settled = await Promise.allSettled(queries);
+          const hits = [];
+          settled.forEach((s) => {
+            if (s.status !== "fulfilled") return;
+            const val = s.value;
+            if (Array.isArray(val)) hits.push(...val);
+            else if (val && Array.isArray(val.results)) hits.push(...val.results);
+          });
+          ingestSocialHits("linkedin", hits);
+        }
+      });
+      await Promise.allSettled(platformJobs);
+    };
+    if (onlySocialMode) {
+      await Promise.all([socialProfileScraperTask(), geminiDiscoveryTask()]);
+    } else {
+      await Promise.all([
+        geminiDiscoveryTask(),
+        overpassTask(),
+        osmTask(),
+        ddgDirectorySweepTask(),
+        bingPlacesTask(),
+        socialProfileScraperTask()
+      ]);
+    }
     const baseLat = typeof lat === "number" ? lat : null;
     const baseLng = typeof lng === "number" ? lng : null;
-    const leads = collected.slice(0, 10).map((item, idx) => {
+    const mappedLeads = collected.map((item, idx) => {
       const safeSlug = item.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 48);
       const id = `multi_${safeSlug || "biz"}_${idx}`;
       const cleanWebsite = item.website && validatePublicHttpUrl(item.website) ? validatePublicHttpUrl(item.website).toString() : null;
@@ -2685,6 +5144,11 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
       const ring = 4e-3 + idx * 2e-3;
       const offsetLat = typeof item.lat === "number" ? item.lat : baseLat !== null ? Number((baseLat + Math.cos(angle) * ring).toFixed(6)) : null;
       const offsetLng = typeof item.lng === "number" ? item.lng : baseLng !== null ? Number((baseLng + Math.sin(angle) * ring).toFixed(6)) : null;
+      const parsedSocialFallback = item.socialProfilePlatform && item.socialProfileUrl ? {
+        platform: item.socialProfilePlatform,
+        canonicalUrl: item.socialProfileUrl,
+        handle: item.socialHandle ?? null
+      } : parseSocialProfileUrl(item.sourceUrl) || parseSocialProfileUrl(item.website);
       return {
         id,
         name: item.name,
@@ -2698,25 +5162,75 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
         rating: typeof item.rating === "number" ? item.rating : null,
         userRatingCount: typeof item.reviewCount === "number" ? item.reviewCount : 0,
         ownerName: item.ownerName || null,
+        ownerRole: item.ownerRole || null,
         ownerEmail: cleanEmail,
         emails: emailList,
-        sourceEngine: item.sourceEngine || "Bing Maps & Web",
+        sourceEngine: item.sourceEngine || "Web / Directory",
+        hasBingPlaces: Boolean(item.hasBingPlaces),
+        socialProfilePlatform: parsedSocialFallback?.platform ?? null,
+        socialProfileUrl: parsedSocialFallback?.canonicalUrl && validatePublicHttpUrl(parsedSocialFallback.canonicalUrl) ? validatePublicHttpUrl(parsedSocialFallback.canonicalUrl).toString() : null,
+        socialHandle: item.socialHandle || parsedSocialFallback?.handle || null,
         bingMapsUri: `https://www.bing.com/maps?q=${encodeURIComponent(
           `${item.name} ${item.address || trimmedLoc}`
         )}`,
-        sourceUrl: item.sourceUrl || null
+        sourceUrl: item.sourceUrl && validatePublicHttpUrl(item.sourceUrl) ? validatePublicHttpUrl(item.sourceUrl).toString() : null
       };
+    });
+    const socialScopedLeads = onlySocialMode ? mappedLeads.filter(
+      (lead) => lead.socialProfilePlatform !== null && selectedSocialProfiles.includes(lead.socialProfilePlatform)
+    ) : mappedLeads;
+    if (activeTargets.includes("has_email")) {
+      const needsScrape = socialScopedLeads.filter(
+        (lead) => !lead.ownerEmail && lead.emails.length === 0 && Boolean(lead.websiteUri) && isOfficialWebsiteUrl(lead.websiteUri)
+      ).slice(0, 25);
+      await runWithConcurrency(needsScrape, 6, async (lead) => {
+        if (!lead.websiteUri) return;
+        const scraped = await scrapeEmailsForWebsiteUrl(lead.websiteUri, {
+          timeoutMs: 2800,
+          maxSubpages: 2
+        });
+        if (scraped.emails.length > 0) {
+          lead.emails = scraped.emails;
+          lead.ownerEmail = scraped.emails[0];
+        }
+        if (!lead.ownerName && scraped.ownerName) {
+          lead.ownerName = scraped.ownerName;
+        }
+      });
+    }
+    const filteredLeads = activeTargets.length === 0 ? socialScopedLeads : socialScopedLeads.filter((lead) => {
+      const hasOfficialSite = isOfficialWebsiteUrl(lead.websiteUri);
+      const hasSocialOnlySite = isSocialOnlyWebsiteUrl(lead.websiteUri);
+      const hasPhone = Boolean(lead.phone && lead.phone.trim());
+      const hasEmail = Boolean(
+        lead.ownerEmail || lead.emails && lead.emails.length > 0
+      );
+      const check = (t) => {
+        if (t === "has_email") return hasEmail;
+        if (t === "no_website") return !hasOfficialSite;
+        if (t === "social_only_website") return hasSocialOnlySite;
+        if (t === "no_gmb") return true;
+        if (t === "no_bing_places") return !lead.hasBingPlaces;
+        if (t === "no_phone") return !hasPhone;
+        if (t === "no_email") return !hasEmail;
+        return true;
+      };
+      return matchMode === "all" ? activeTargets.every(check) : activeTargets.some(check);
     });
     res.json({
       ok: true,
       searchGroundingLimited,
-      leads
+      leads: filteredLeads.slice(0, targetMaxLeads),
+      bingMatchedNames: Array.from(bingMatchedNameSet)
     });
   });
   const handleSocialScrape = async (req, res) => {
     const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in with Google required for social lead scanning." });
+      return;
+    }
     const {
-      uid,
       searchToken,
       query,
       subreddits,
@@ -2724,31 +5238,109 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
       buyerIntentOnly = true,
       tzOffsetMinutes
     } = req.body;
-    const resolvedUid = verifiedUser?.uid || (typeof uid === "string" ? uid.trim() : "");
-    const isPaidUser = Boolean(getActiveSubscription(resolvedUid));
+    const resolvedUid = verifiedUser.uid;
+    const isPaidUser = Boolean(await getActiveSubscriptionAsync(resolvedUid, verifiedUser.idToken));
     let quotaMeta = {};
-    if (!consumeValidSearchToken(searchToken)) {
-      const rateKey = resolvedUid ? `uid:${resolvedUid}` : `ip:${getClientIp(req)}`;
+    if (!verifySearchTokenForUid(searchToken, resolvedUid, { consume: true, scope: "search" })) {
+      const tzNorm = normalizeTzOffsetMinutes(tzOffsetMinutes);
+      const cookieQuota = readSignedQuotaCookie(req, resolvedUid);
+      const fsQuota = await getUserQuotaFromFirestore(resolvedUid, verifiedUser.idToken);
+      const now = Date.now();
+      const mergedHint = (() => {
+        if (!fsQuota || !fsQuota.exists) return cookieQuota;
+        const base = cookieQuota ? { ...cookieQuota } : {
+          uid: resolvedUid,
+          dailyCount: 0,
+          lastResetAtMs: now,
+          nextResetAtMs: fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+        };
+        if (!isPaidUser && fsQuota.freeSearchesUsed > 0 && (fsQuota.freeQuotaResetAtMs === null || fsQuota.freeQuotaResetAtMs > now)) {
+          base.dailyCount = Math.max(base.dailyCount, fsQuota.freeSearchesUsed);
+          base.nextResetAtMs = Math.max(
+            base.nextResetAtMs,
+            fsQuota.freeQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+          );
+        }
+        if (isPaidUser && fsQuota.paidSearchesUsed > 0 && (fsQuota.paidQuotaResetAtMs === null || fsQuota.paidQuotaResetAtMs > now)) {
+          base.paidDailyCount = Math.max(base.paidDailyCount ?? 0, fsQuota.paidSearchesUsed);
+          base.paidNextResetAtMs = Math.max(
+            base.paidNextResetAtMs ?? 0,
+            fsQuota.paidQuotaResetAtMs ?? computeNextMidnightMs(now, tzNorm)
+          );
+        }
+        return base;
+      })();
       const limitCheck = consumeSearchRateLimit(
-        rateKey,
+        `uid:${resolvedUid}`,
         isPaidUser,
-        normalizeTzOffsetMinutes(tzOffsetMinutes)
+        tzNorm,
+        resolvedUid,
+        getClientIp(req),
+        mergedHint
       );
       quotaMeta = {
         freeSearchesUsed: limitCheck.freeSearchesUsed,
         freeSearchesRemaining: limitCheck.freeSearchesRemaining,
         nextResetAt: limitCheck.nextResetAt
       };
+      if (isPaidUser && limitCheck.allowed && typeof limitCheck.paidSearchesUsed === "number") {
+        setSignedQuotaCookie(res, req, {
+          uid: resolvedUid,
+          dailyCount: cookieQuota?.dailyCount ?? 0,
+          lastResetAtMs: limitCheck.lastResetAtMs,
+          nextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          lastSearchAtMs: limitCheck.lastSearchAtMs,
+          paidDailyCount: limitCheck.paidSearchesUsed,
+          paidNextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          paidHourlyTsSec: limitCheck.paidHourlyTsSec ?? []
+        });
+        await syncUserPaidQuotaToFirestore({
+          uid: resolvedUid,
+          email: verifiedUser.rawEmail || verifiedUser.email,
+          displayName: verifiedUser.displayName,
+          paidSearchesUsed: limitCheck.paidSearchesUsed,
+          nextResetAtMs: limitCheck.paidNextResetAtMs ?? limitCheck.nextResetAtMs,
+          idToken: verifiedUser.idToken,
+          fsState: fsQuota
+        });
+      }
       if (!limitCheck.allowed) {
+        res.setHeader("Retry-After", String(Math.max(1, limitCheck.retryAfterSeconds)));
         res.status(429).json({
           ok: false,
           dailyLimitReached: Boolean(limitCheck.dailyLimitReached),
+          paidFairUseLimitReached: Boolean(limitCheck.paidFairUseLimitReached),
           rateLimited: !limitCheck.dailyLimitReached,
           retryAfterSeconds: limitCheck.retryAfterSeconds,
           nextResetAt: limitCheck.nextResetAt,
           freeSearchesUsed: limitCheck.freeSearchesUsed,
           freeSearchesRemaining: limitCheck.freeSearchesRemaining,
-          error: limitCheck.dailyLimitReached ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now." : "Search temporarily paused due to high scan activity. Please try again in a few minutes."
+          error: limitCheck.error || (limitCheck.dailyLimitReached ? "Today's 3 free searches are used. Your free limit resets at 12:00 AM, or upgrade to a paid plan to continue right now." : "Search temporarily paused due to high scan activity. Please try again in a few minutes.")
+        });
+        return;
+      }
+    } else if (isPaidUser) {
+      const socialBurst = enforceMultiWindowLimit([
+        {
+          key: `social_scrape_paid_min:${resolvedUid}`,
+          max: PAID_SEARCH_PER_MINUTE_LIMIT + 2,
+          windowMs: MINUTE_MS,
+          label: "minute"
+        },
+        {
+          key: `social_scrape_paid_hr:${resolvedUid}`,
+          max: PAID_SEARCH_HOURLY_LIMIT + 5,
+          windowMs: SEARCH_WINDOW_MS,
+          label: "hour"
+        }
+      ]);
+      if (!socialBurst.allowed) {
+        res.setHeader("Retry-After", String(socialBurst.retryAfterSeconds));
+        res.status(429).json({
+          ok: false,
+          rateLimited: true,
+          retryAfterSeconds: socialBurst.retryAfterSeconds,
+          error: `Social scan fair-use limit reached. Please try again in ${formatRetryWait(socialBurst.retryAfterSeconds)}.`
         });
         return;
       }
@@ -2918,16 +5510,21 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
   app2.post("/api/reddit/scrape", handleSocialScrape);
   app2.post("/api/social/scrape", handleSocialScrape);
   app2.post("/api/outreach/email", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in with Google required." });
+      return;
+    }
     const {
-      uid,
       provider,
       to,
       subject,
       body,
       leadName,
+      senderName,
       config
     } = req.body;
-    if (!getActiveSubscription(uid)) {
+    if (!await getActiveSubscriptionAsync(verifiedUser.uid, verifiedUser.idToken)) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,
@@ -2935,8 +5532,80 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
       });
       return;
     }
-    if (!to || !subject || !body) {
-      res.status(400).json({ ok: false, error: "Recipient email, subject, and body are required." });
+    const emailIp = getClientIp(req);
+    const emailRateChecks = [
+      {
+        key: `outreach_email_min:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_PER_MINUTE_LIMIT,
+        windowMs: MINUTE_MS,
+        label: "minute"
+      },
+      {
+        key: `outreach_email_hr:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: "hour"
+      },
+      {
+        key: `outreach_email_day:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_DAILY_LIMIT,
+        windowMs: DAY_MS,
+        label: "day"
+      }
+    ];
+    if (emailIp && emailIp !== "unknown") {
+      emailRateChecks.push({
+        key: `outreach_email_ip_hr:${emailIp}`,
+        max: PAID_OUTREACH_IP_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: "hour"
+      });
+    }
+    const emailRate = enforceMultiWindowLimit(emailRateChecks);
+    if (!emailRate.allowed) {
+      res.setHeader("Retry-After", String(emailRate.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        retryAfterSeconds: emailRate.retryAfterSeconds,
+        error: `Email outreach fair-use limit reached (${PAID_OUTREACH_PER_MINUTE_LIMIT}/min, ${PAID_OUTREACH_HOURLY_LIMIT}/hour). Please try again in ${formatRetryWait(emailRate.retryAfterSeconds)}.`
+      });
+      return;
+    }
+    const isSafeEmailAddress = (val) => {
+      if (!val || /[\r\n]/.test(val) || val.length > 200) return false;
+      return /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,20}$/.test(val.trim());
+    };
+    const parseSenderIdentity = (rawFrom, fallbackName) => {
+      const cleaned = rawFrom.replace(/[\r\n]/g, "").trim();
+      if (!cleaned) return null;
+      const angleMatch = cleaned.match(/^([^<>]{0,120})<([^<>]+)>$/);
+      if (angleMatch) {
+        const extractedEmail = angleMatch[2].trim();
+        if (!isSafeEmailAddress(extractedEmail)) return null;
+        const extractedName = angleMatch[1].replace(/^["']|["']$/g, "").trim() || fallbackName?.replace(/[\r\n<>]/g, "").trim();
+        return {
+          email: extractedEmail,
+          ...extractedName ? { name: extractedName.slice(0, 100) } : {},
+          formatted: extractedName ? `${extractedName.slice(0, 100)} <${extractedEmail}>` : extractedEmail
+        };
+      }
+      if (!isSafeEmailAddress(cleaned)) return null;
+      const safeName = fallbackName?.replace(/[\r\n<>]/g, "").trim();
+      return {
+        email: cleaned,
+        ...safeName ? { name: safeName.slice(0, 100) } : {},
+        formatted: safeName ? `${safeName.slice(0, 100)} <${cleaned}>` : cleaned
+      };
+    };
+    const cleanTo = typeof to === "string" ? to.trim() : "";
+    const cleanSubject = typeof subject === "string" ? subject.replace(/[\r\n]+/g, " ").trim().slice(0, 200) : "";
+    const cleanBody = typeof body === "string" ? body.slice(0, 8e3) : "";
+    const cleanLeadName = typeof leadName === "string" ? leadName.replace(/[\r\n<>]/g, "").trim().slice(0, 120) : void 0;
+    const rawReplyTo = config?.replyTo?.trim() || "";
+    const cleanReplyTo = rawReplyTo && isSafeEmailAddress(rawReplyTo) ? rawReplyTo : "";
+    if (!cleanTo || !isSafeEmailAddress(cleanTo) || !cleanSubject || !cleanBody) {
+      res.status(400).json({ ok: false, error: "Valid recipient email, subject, and body are required." });
       return;
     }
     if (provider === "resend") {
@@ -2951,13 +5620,13 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
       }
       try {
         const resendPayload = {
-          from,
-          to: [to.trim()],
-          subject,
-          text: body
+          from: from.replace(/[\r\n]/g, ""),
+          to: [cleanTo],
+          subject: cleanSubject,
+          text: cleanBody
         };
-        if (config?.replyTo?.trim()) {
-          resendPayload.reply_to = config.replyTo.trim();
+        if (cleanReplyTo) {
+          resendPayload.reply_to = cleanReplyTo;
         }
         const r = await fetch("https://api.resend.com/emails", {
           method: "POST",
@@ -2985,6 +5654,229 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
         return;
       }
     }
+    if (provider === "brevo") {
+      const apiKey = config?.brevoApiKey?.trim();
+      const fromParsed = parseSenderIdentity(config?.fromEmail || "", senderName);
+      if (!apiKey || !fromParsed) {
+        res.status(400).json({
+          ok: false,
+          error: "Brevo API key and a valid verified Sender Email are required in Integrations."
+        });
+        return;
+      }
+      try {
+        const brevoPayload = {
+          sender: {
+            email: fromParsed.email,
+            ...fromParsed.name ? { name: fromParsed.name } : {}
+          },
+          to: [
+            {
+              email: cleanTo,
+              ...cleanLeadName ? { name: cleanLeadName } : {}
+            }
+          ],
+          subject: cleanSubject,
+          textContent: cleanBody
+        };
+        if (cleanReplyTo) {
+          brevoPayload.replyTo = { email: cleanReplyTo };
+        }
+        const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "api-key": apiKey
+          },
+          body: JSON.stringify(brevoPayload)
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          res.status(r.status).json({
+            ok: false,
+            error: data.message || `Brevo returned status ${r.status}`
+          });
+          return;
+        }
+        res.json({ ok: true, provider: "brevo", messageId: data.messageId ?? "sent" });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to connect to Brevo API."
+        });
+        return;
+      }
+    }
+    if (provider === "mailjet") {
+      const apiKey = config?.mailjetApiKey?.trim();
+      const apiSecret = config?.mailjetApiSecret?.trim();
+      const fromParsed = parseSenderIdentity(config?.fromEmail || "", senderName);
+      if (!apiKey || !apiSecret || !fromParsed) {
+        res.status(400).json({
+          ok: false,
+          error: "Mailjet API Key, Secret Key, and verified Sender Email are required in Integrations."
+        });
+        return;
+      }
+      try {
+        const messageObj = {
+          From: {
+            Email: fromParsed.email,
+            ...fromParsed.name ? { Name: fromParsed.name } : {}
+          },
+          To: [
+            {
+              Email: cleanTo,
+              ...cleanLeadName ? { Name: cleanLeadName } : {}
+            }
+          ],
+          Subject: cleanSubject,
+          TextPart: cleanBody
+        };
+        if (cleanReplyTo) {
+          messageObj.ReplyTo = { Email: cleanReplyTo };
+        }
+        const basicAuth = Buffer.from(`${apiKey}:${apiSecret}`).toString("base64");
+        const r = await fetch("https://api.mailjet.com/v3.1/send", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Basic ${basicAuth}`
+          },
+          body: JSON.stringify({ Messages: [messageObj] })
+        });
+        const data = await r.json().catch(() => ({}));
+        const firstMsg = data.Messages?.[0];
+        if (!r.ok || firstMsg && firstMsg.Status && firstMsg.Status !== "success") {
+          const msgErr = firstMsg?.Errors?.[0]?.ErrorMessage || data.ErrorMessage || `Mailjet returned status ${r.status}`;
+          res.status(r.ok ? 400 : r.status).json({
+            ok: false,
+            error: msgErr
+          });
+          return;
+        }
+        const msgId = firstMsg?.To?.[0]?.MessageID !== void 0 ? String(firstMsg.To[0].MessageID) : firstMsg?.To?.[0]?.MessageUUID || "sent";
+        res.json({ ok: true, provider: "mailjet", messageId: msgId });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to connect to Mailjet API."
+        });
+        return;
+      }
+    }
+    if (provider === "mailtrap") {
+      const apiToken = config?.mailtrapApiToken?.trim();
+      const fromParsed = parseSenderIdentity(config?.fromEmail || "", senderName);
+      if (!apiToken || !fromParsed) {
+        res.status(400).json({
+          ok: false,
+          error: "Mailtrap Sending API Token and verified Sender Email are required in Integrations."
+        });
+        return;
+      }
+      try {
+        const mailtrapPayload = {
+          from: {
+            email: fromParsed.email,
+            ...fromParsed.name ? { name: fromParsed.name } : {}
+          },
+          to: [
+            {
+              email: cleanTo,
+              ...cleanLeadName ? { name: cleanLeadName } : {}
+            }
+          ],
+          subject: cleanSubject,
+          text: cleanBody
+        };
+        if (cleanReplyTo) {
+          mailtrapPayload.headers = { "Reply-To": cleanReplyTo };
+        }
+        const r = await fetch("https://send.api.mailtrap.io/api/send", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiToken}`
+          },
+          body: JSON.stringify(mailtrapPayload)
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || data.success === false) {
+          res.status(r.ok ? 400 : r.status).json({
+            ok: false,
+            error: Array.isArray(data.errors) && data.errors[0] || data.error || `Mailtrap returned status ${r.status}`
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: "mailtrap",
+          messageId: data.message_ids?.[0] ?? "sent"
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to connect to Mailtrap API."
+        });
+        return;
+      }
+    }
+    if (provider === "smtp2go") {
+      const apiKey = config?.smtp2goApiKey?.trim();
+      const fromParsed = parseSenderIdentity(config?.fromEmail || "", senderName);
+      if (!apiKey || !fromParsed) {
+        res.status(400).json({
+          ok: false,
+          error: "SMTP2GO API Key and verified Sender Email are required in Integrations."
+        });
+        return;
+      }
+      try {
+        const smtp2goPayload = {
+          sender: fromParsed.formatted,
+          to: [cleanTo],
+          subject: cleanSubject,
+          text_body: cleanBody
+        };
+        if (cleanReplyTo) {
+          smtp2goPayload.custom_headers = [{ header: "Reply-To", value: cleanReplyTo }];
+        }
+        const r = await fetch("https://api.smtp2go.com/v3/email/send", {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "X-Smtp2go-Api-Key": apiKey
+          },
+          body: JSON.stringify(smtp2goPayload)
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || data.data?.failed && data.data.failed > 0 && !data.data?.succeeded) {
+          res.status(r.ok ? 400 : r.status).json({
+            ok: false,
+            error: data.data?.error || data.data?.failures?.[0] || `SMTP2GO returned status ${r.status}`
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          provider: "smtp2go",
+          messageId: data.data?.email_id ?? data.request_id ?? "sent"
+        });
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to connect to SMTP2GO API."
+        });
+        return;
+      }
+    }
     if (provider === "custom_webhook") {
       const parsedWebhook = config?.webhookUrl ? validatePublicHttpUrl(config.webhookUrl) : null;
       if (!parsedWebhook) {
@@ -2998,14 +5890,16 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
         }
         const r = await fetch(parsedWebhook.toString(), {
           method: "POST",
+          redirect: "error",
           headers,
           body: JSON.stringify({
             channel: "email",
-            to: to.trim(),
+            to: cleanTo,
             fromEmail: config?.fromEmail?.trim() || void 0,
-            subject,
-            body,
-            leadName
+            replyTo: cleanReplyTo || void 0,
+            subject: cleanSubject,
+            body: cleanBody,
+            leadName: cleanLeadName
           })
         });
         if (!r.ok) {
@@ -3029,19 +5923,63 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
     res.status(400).json({ ok: false, error: "Unsupported email provider selected." });
   });
   app2.post("/api/outreach/whatsapp", async (req, res) => {
+    const verifiedUser = await verifyFirebaseBearerToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, error: "Sign in with Google required." });
+      return;
+    }
     const {
-      uid,
       provider,
       toPhone,
       message,
       leadName,
       config
     } = req.body;
-    if (!getActiveSubscription(uid)) {
+    if (!await getActiveSubscriptionAsync(verifiedUser.uid, verifiedUser.idToken)) {
       res.status(402).json({
         ok: false,
         requiresUpgrade: true,
         error: "Active paid plan (\u20B999/week or \u20B9199/month) verified on server is required for WhatsApp API outreach."
+      });
+      return;
+    }
+    const waIp = getClientIp(req);
+    const waRateChecks = [
+      {
+        key: `outreach_wa_min:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_PER_MINUTE_LIMIT,
+        windowMs: MINUTE_MS,
+        label: "minute"
+      },
+      {
+        key: `outreach_wa_hr:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: "hour"
+      },
+      {
+        key: `outreach_wa_day:${verifiedUser.uid}`,
+        max: PAID_OUTREACH_DAILY_LIMIT,
+        windowMs: DAY_MS,
+        label: "day"
+      }
+    ];
+    if (waIp && waIp !== "unknown") {
+      waRateChecks.push({
+        key: `outreach_wa_ip_hr:${waIp}`,
+        max: PAID_OUTREACH_IP_HOURLY_LIMIT,
+        windowMs: SEARCH_WINDOW_MS,
+        label: "hour"
+      });
+    }
+    const waRate = enforceMultiWindowLimit(waRateChecks);
+    if (!waRate.allowed) {
+      res.setHeader("Retry-After", String(waRate.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        retryAfterSeconds: waRate.retryAfterSeconds,
+        error: `WhatsApp outreach fair-use limit reached (${PAID_OUTREACH_PER_MINUTE_LIMIT}/min, ${PAID_OUTREACH_HOURLY_LIMIT}/hour). Please try again in ${formatRetryWait(waRate.retryAfterSeconds)}.`
       });
       return;
     }
@@ -3077,7 +6015,7 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
               messaging_product: "whatsapp",
               to: normalizedDigits,
               type: "text",
-              text: { body: message }
+              text: { body: String(message).slice(0, 4e3) }
             })
           }
         );
@@ -3116,11 +6054,12 @@ Never invent businesses, phone numbers, or emails. Set website/email/ownerName t
         }
         const r = await fetch(parsedWebhook.toString(), {
           method: "POST",
+          redirect: "error",
           headers,
           body: JSON.stringify({
             channel: "whatsapp",
             toPhone: normalizedDigits,
-            message,
+            message: String(message).slice(0, 4e3),
             leadName
           })
         });

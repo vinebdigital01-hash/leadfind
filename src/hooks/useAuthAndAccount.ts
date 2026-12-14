@@ -19,6 +19,7 @@ import {
 } from 'firebase/firestore';
 import {
   auth,
+  authorizedFetch,
   db,
   googleProvider,
   handleFirestoreError,
@@ -367,6 +368,27 @@ export function useAuthAndAccount() {
             convertedAt:
               typeof d.convertedAt === 'string' ? d.convertedAt : null,
             interactions: Array.isArray(d.interactions) ? d.interactions : [],
+            tags: Array.isArray(d.tags)
+              ? d.tags
+                  .filter(
+                    (t: unknown): t is { id: string; label: string; color: string } =>
+                      Boolean(
+                        t &&
+                          typeof t === 'object' &&
+                          typeof (t as { label?: unknown }).label === 'string'
+                      )
+                  )
+                  .slice(0, 10)
+                  .map((t) => ({
+                    id: String(t.id || t.label).slice(0, 60),
+                    label: String(t.label).slice(0, 28),
+                    color: (t.color as LeadNotesState['tags'] extends (infer U)[] | undefined
+                      ? U extends { color: infer C }
+                        ? C
+                        : never
+                      : never) || 'blue',
+                  }))
+              : [],
             updatedAt:
               typeof d.updatedAt === 'string'
                 ? d.updatedAt
@@ -393,15 +415,11 @@ export function useAuthAndAccount() {
   const refreshPaymentStatus = useCallback(async () => {
     if (!user) return;
     try {
-      const idToken = await user.getIdToken();
       const tzOffsetMinutes = new Date().getTimezoneOffset();
-      const res = await fetch(
+      const res = await authorizedFetch(
         `/api/payments/status?uid=${encodeURIComponent(user.uid)}&tzOffsetMinutes=${encodeURIComponent(
           String(tzOffsetMinutes)
-        )}`,
-        {
-          headers: { Authorization: `Bearer ${idToken}` },
-        }
+        )}`
       );
       if (!res.ok) return;
       const data = (await res.json()) as {
@@ -610,15 +628,13 @@ export function useAuthAndAccount() {
     searchToken?: string;
     error?: string;
   }> => {
-    if (!user || !account) return { allowed: false };
+    if (!user) return { allowed: false };
     try {
-      const idToken = await user.getIdToken();
       const tzOffsetMinutes = new Date().getTimezoneOffset();
-      const res = await fetch('/api/search/authorize', {
+      const res = await authorizedFetch('/api/search/authorize', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ uid: user.uid, tzOffsetMinutes }),
       });
@@ -681,12 +697,10 @@ export function useAuthAndAccount() {
       if (!user) {
         throw new Error('Please sign in first before submitting a payment UTR.');
       }
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/payments/submit-utr', {
+      const res = await authorizedFetch('/api/payments/submit-utr', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           plan,
@@ -712,10 +726,7 @@ export function useAuthAndAccount() {
 
   const fetchAdminPayments = useCallback(async () => {
     if (!user) throw new Error('Sign in required.');
-    const idToken = await user.getIdToken();
-    const res = await fetch('/api/admin/payments', {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
+    const res = await authorizedFetch('/api/admin/payments');
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       error?: string;
@@ -754,12 +765,10 @@ export function useAuthAndAccount() {
   const adminResetExhaustedLimits = useCallback(
     async (all = false): Promise<number> => {
       if (!user) return 0;
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/limits/reset', {
+      const res = await authorizedFetch('/api/admin/limits/reset', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ all }),
       });
@@ -780,12 +789,10 @@ export function useAuthAndAccount() {
   const adminApproveUtr = useCallback(
     async (utr: string) => {
       if (!user) return;
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/payments/approve', {
+      const res = await authorizedFetch('/api/admin/payments/approve', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ utr }),
       });
@@ -801,12 +808,10 @@ export function useAuthAndAccount() {
   const adminRejectUtr = useCallback(
     async (utr: string, note?: string) => {
       if (!user) return;
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/payments/reject', {
+      const res = await authorizedFetch('/api/admin/payments/reject', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ utr, note }),
       });
@@ -822,12 +827,10 @@ export function useAuthAndAccount() {
   const adminRevokePaidPlan = useCallback(
     async (params: { uid?: string; all?: boolean }) => {
       if (!user) return;
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/payments/revoke', {
+      const res = await authorizedFetch('/api/admin/payments/revoke', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify(params),
       });
@@ -957,6 +960,11 @@ export function useAuthAndAccount() {
             type: item.type,
             summary: String(item.summary).slice(0, 240),
             timestamp: String(item.timestamp).slice(0, 50),
+          })),
+          tags: (tracker.tags ?? []).slice(0, 10).map((t) => ({
+            id: String(t.id).slice(0, 60),
+            label: String(t.label).trim().slice(0, 28),
+            color: String(t.color).slice(0, 20),
           })),
           status: tracker.status,
           notes: (tracker.notes || '').slice(0, 2000),

@@ -6,6 +6,7 @@ import {
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
 import {
+  Activity,
   BarChart3,
   Bell,
   BellOff,
@@ -18,8 +19,11 @@ import {
   Home,
   Lock,
   LogOut,
+  MailCheck,
+  MapPin,
   Menu,
   MessageSquareText,
+  Radar,
   Rss,
   Settings2,
   ShieldCheck,
@@ -28,31 +32,40 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { AdminInsightsView } from './components/AdminInsightsView';
 import { AgencyOnboardingModal } from './components/AgencyOnboardingModal';
 import { AgencySettingsModal } from './components/AgencySettingsModal';
 import { AuthModal } from './components/AuthModal';
+import { BulkEmailVerifierModal } from './components/BulkEmailVerifierModal';
 import { ConversionReportView } from './components/ConversionReportView';
+import { EnrichmentQueueBar } from './components/EnrichmentQueueBar';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { GrowthSuiteView } from './components/GrowthSuiteView';
 import { HomePage } from './components/HomePage';
 import { LeadDetailDrawer } from './components/LeadDetailDrawer';
 import { LeadMapPanel } from './components/LeadMapPanel';
 import { LeadTable, SortField } from './components/LeadTable';
 import { SelectedLocation } from './components/LocationAutocomplete';
+import { MultiCityScannerModal } from './components/MultiCityScannerModal';
 import { PitchTemplatesView } from './components/PitchTemplatesView';
 import { PricingModal } from './components/PricingModal';
 import { RedditScraperView } from './components/RedditScraperView';
 import { ResetCountdownTimer } from './components/ResetCountdownTimer';
 import { SearchFilterBar } from './components/SearchFilterBar';
+import { authorizedFetch } from './firebase';
 import { useAuthAndAccount } from './hooks/useAuthAndAccount';
 import {
   AuditFiltersState,
   BusinessLead,
+  FollowUpSequenceItem,
   LeadInteraction,
   LeadInteractionType,
   LeadNotesState,
   LeadStatus,
+  LeadTag,
   PreScanLeadTarget,
   RedditLeadPost,
+  SavedSearchAlert,
   SearchFiltersState,
   SearchPreset,
   SocialPlatformId,
@@ -71,15 +84,29 @@ import {
   matchesPreScanTargetCriteria,
   mergeMultiEngineLeads,
   PRE_SCAN_TARGET_OPTIONS,
+  recomputeLeadPhotosAudit,
   SEARCH_PRESETS,
   searchMultiEngineBusinesses,
 } from './utils/leadAudit';
+import { generateAndDownloadBrandedAuditPdf } from './utils/auditPdfGenerator';
+import {
+  loadCustomTagLibrary,
+  makeTagId,
+  mergeAvailableTags,
+  saveCustomTagLibrary,
+} from './utils/leadTags';
+import { buildThreeStepSequence } from './utils/growthTools';
 import {
   getBrowserNotificationPermission,
   playHotLeadChime,
   requestBrowserNotificationPermission,
   sendHotLeadBrowserNotification,
 } from './utils/hotLeadAlert';
+import {
+  configureEnrichmentLimits,
+  socialEnrichmentQueue,
+} from './utils/rateLimitQueue';
+import { logUserSearchEvent } from './utils/searchInsights';
 
 const GOOGLE_MAPS_API_KEY =
   (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) ?? '';
@@ -89,7 +116,14 @@ const DEFAULT_CENTER: google.maps.LatLngLiteral = {
   lng: -97.7431,
 };
 
-type WorkspaceView = 'discover' | 'reddit' | 'shortlist' | 'conversions' | 'playbook';
+type WorkspaceView =
+  | 'discover'
+  | 'reddit'
+  | 'shortlist'
+  | 'growth'
+  | 'conversions'
+  | 'playbook'
+  | 'admin_insights';
 
 const PLACE_FIELDS = [
   'id',
@@ -147,6 +181,10 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
   const placesLib = useMapsLibrary('places');
   const apiStatus = useApiLoadingStatus();
 
+  useEffect(() => {
+    configureEnrichmentLimits(hasUnlimitedPlan);
+  }, [hasUnlimitedPlan]);
+
   const [activeView, setActiveView] = useState<WorkspaceView>('discover');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<'list' | 'map'>('list');
@@ -196,6 +234,55 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
   const [hasSearched, setHasSearched] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [noGmbNotice, setNoGmbNotice] = useState<string | null>(null);
+
+  // Growth Suite: 3-Step Follow-Up Sequences, Saved Search Radar, Multi-City Scan & Bulk MX Verifier
+  const [sequences, setSequences] = useState<FollowUpSequenceItem[]>([]);
+  const [savedAlerts, setSavedAlerts] = useState<SavedSearchAlert[]>([]);
+  const [multiCityModalOpen, setMultiCityModalOpen] = useState(false);
+  const [multiCityRunning, setMultiCityRunning] = useState(false);
+  const [multiCityProgress, setMultiCityProgress] = useState<{
+    current: number;
+    total: number;
+    activeArea: string;
+    totalDiscovered: number;
+    completedAreas: string[];
+  } | null>(null);
+  const [emailVerifierModalOpen, setEmailVerifierModalOpen] = useState(false);
+  const [checkingAlertId, setCheckingAlertId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const uidKey = user?.uid || 'guest';
+    try {
+      const rawSeq = localStorage.getItem(`leadfind_sequences_${uidKey}`);
+      setSequences(rawSeq ? (JSON.parse(rawSeq) as FollowUpSequenceItem[]) : []);
+    } catch {
+      setSequences([]);
+    }
+    try {
+      const rawAlerts = localStorage.getItem(`leadfind_radar_${uidKey}`);
+      setSavedAlerts(rawAlerts ? (JSON.parse(rawAlerts) as SavedSearchAlert[]) : []);
+    } catch {
+      setSavedAlerts([]);
+    }
+  }, [user?.uid]);
+
+  useEffect(() => {
+    const uidKey = user?.uid || 'guest';
+    try {
+      localStorage.setItem(`leadfind_sequences_${uidKey}`, JSON.stringify(sequences));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [sequences, user?.uid]);
+
+  useEffect(() => {
+    const uidKey = user?.uid || 'guest';
+    try {
+      localStorage.setItem(`leadfind_radar_${uidKey}`, JSON.stringify(savedAlerts));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [savedAlerts, user?.uid]);
 
   const [redditPosts, setRedditPosts] = useState<RedditLeadPost[]>([]);
   const [redditSourcesUsed, setRedditSourcesUsed] = useState<string[]>([]);
@@ -295,7 +382,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       append?: boolean;
       centerBias?: google.maps.LatLngLiteral;
       filtersOverride?: SearchFiltersState;
-    }) => {
+    }): Promise<BusinessLead[]> => {
       if (!user) {
         pendingSearchRef.current = options;
         const label = options.locationLabel?.trim()
@@ -303,12 +390,12 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           : options.query.trim() || 'visible map area';
         setPendingQueryLabel(label);
         setAuthModalOpen(true);
-        return;
+        return [];
       }
 
       if (!account) {
         pendingSearchRef.current = options;
-        return;
+        return [];
       }
 
       if (!hasUnlimitedPlan && freeSearchesRemaining <= 0) {
@@ -317,7 +404,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         );
         setPricingInitialTab('plans');
         setPricingModalOpen(true);
-        return;
+        return [];
       }
 
       const authResult = await tryConsumeSearch();
@@ -329,13 +416,13 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           );
           setPricingInitialTab('plans');
           setPricingModalOpen(true);
-          return;
+          return [];
         }
         setScanError(
           authResult.error ||
             'Unable to authorize search right now. Please try again in a moment.'
         );
-        return;
+        return [];
       }
 
       const activeSearch = options.filtersOverride ?? searchFilters;
@@ -453,12 +540,10 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                   };
                 }
 
-                const idToken = await user?.getIdToken();
-                const res = await fetch('/api/places/search-text', {
+                const res = await authorizedFetch('/api/places/search-text', {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
-                    ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
                   },
                   body: JSON.stringify({
                     ...proxyBody,
@@ -659,6 +744,19 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           }
         }
 
+        // Persist search activity event for Admin-only Search Insights
+        void logUserSearchEvent({
+          query: trimmedQuery,
+          location:
+            options.locationLabel?.trim() ||
+            locationText.trim() ||
+            'Current Map Area',
+          searchType: shouldAppend ? 'multi_city' : 'places',
+          resultsCount: preparedLeads.length,
+          plan: account?.plan ?? 'free',
+          displayName: user?.displayName,
+        });
+
         // Hydrate any pre-scraped emails & owner info immediately into notesMap
         const preScrapedWithEmail = preparedLeads.filter(
           (item) =>
@@ -690,108 +788,120 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           });
         }
 
-        // Automatically discover emails, owner info & LinkedIn for active search scans
+        // Automatically discover emails, owner info & LinkedIn via the rate-limited queue
+        if (!shouldAppend) {
+          socialEnrichmentQueue.clearByTag(
+            'auto_enrich',
+            'Replaced by new search'
+          );
+        }
+
         const targetsToEnrich = preparedLeads.filter(
           (item) => item.socialEnrichment?.status === 'loading'
         );
         if (targetsToEnrich.length > 0) {
-          const runSeq = ++searchRunSeqRef.current;
+          const runSeq = shouldAppend
+            ? searchRunSeqRef.current
+            : ++searchRunSeqRef.current;
           const runTargets = activeTargets;
           const runMatchMode = activeMatchMode;
           void (async () => {
             setIsEnrichingSocials(true);
             try {
-              const batchSize = 3;
-              let hitEnrichRateLimit = false;
-              for (let i = 0; i < targetsToEnrich.length; i += batchSize) {
-                if (searchRunSeqRef.current !== runSeq || hitEnrichRateLimit) break;
-                const batch = targetsToEnrich.slice(i, i + batchSize);
-                await Promise.all(
-                  batch.map(async (lead) => {
-                    const enrichment = await enrichLeadWebsiteSocials({
-                      uid: user?.uid,
-                      websiteUri: lead.websiteUri,
-                      businessName: lead.name,
-                      category: lead.category,
-                      address: lead.formattedAddress,
-                    });
-                    if (enrichment.rateLimited) {
-                      hitEnrichRateLimit = true;
-                    }
-                    if (searchRunSeqRef.current !== runSeq) return;
-                    const bestEmail =
-                      enrichment.ownerEmail ||
-                      enrichment.email ||
-                      enrichment.emails[0] ||
-                      null;
-                    const updatedLead: BusinessLead = {
-                      ...lead,
-                      socialEnrichment: enrichment,
-                    };
-                    const stillMatchesTarget =
-                      (!runTargets.includes('no_email') &&
-                        !runTargets.includes('has_email')) ||
-                      matchesPreScanTargetCriteria(
-                        updatedLead,
-                        runTargets,
-                        runMatchMode
-                      );
+              await Promise.all(
+                targetsToEnrich.map(async (lead) => {
+                  const enrichment = await enrichLeadWebsiteSocials({
+                    uid: user?.uid,
+                    websiteUri: lead.websiteUri,
+                    businessName: lead.name,
+                    category: lead.category,
+                    address: lead.formattedAddress,
+                    priority: 'normal',
+                    dedupeKey: lead.id,
+                    batchTag: 'auto_enrich',
+                  });
 
-                    if (!stillMatchesTarget) {
-                      setLeads((prev) => prev.filter((l) => l.id !== lead.id));
-                      setSelectedLeadId((cur) => (cur === lead.id ? null : cur));
-                      setHotLeadBanner((cur) =>
-                        cur && cur.topLead.id === lead.id ? null : cur
-                      );
-                      return;
-                    }
+                  if (searchRunSeqRef.current !== runSeq) return;
 
+                  if (enrichment.status === 'idle') {
                     setLeads((prev) =>
                       prev.map((l) =>
-                        l.id === lead.id ? { ...l, socialEnrichment: enrichment } : l
+                        l.id === lead.id
+                          ? {
+                              ...l,
+                              socialEnrichment: {
+                                ...(l.socialEnrichment ?? enrichment),
+                                status: 'idle',
+                                rateLimited: enrichment.rateLimited,
+                              },
+                            }
+                          : l
                       )
                     );
-                    if (bestEmail || enrichment.ownerName) {
-                      setNotesMap((prev) => ({
-                        ...prev,
-                        [lead.id]: {
-                          ...prev[lead.id],
-                          status: prev[lead.id]?.status ?? 'new',
-                          notes: prev[lead.id]?.notes ?? '',
-                          ownerName: enrichment.ownerName || prev[lead.id]?.ownerName,
-                          ownerEmail:
-                            enrichment.ownerEmail || prev[lead.id]?.ownerEmail,
-                          customEmail:
-                            prev[lead.id]?.customEmail || bestEmail || undefined,
-                          updatedAt: new Date().toISOString(),
-                        },
-                      }));
-                    }
-                  })
-                );
-              }
-              if (hitEnrichRateLimit && searchRunSeqRef.current === runSeq) {
-                setLeads((prev) =>
-                  prev.map((l) =>
-                    l.socialEnrichment?.status === 'loading'
-                      ? {
-                          ...l,
-                          socialEnrichment: {
-                            ...l.socialEnrichment,
-                            status: 'idle',
-                          },
-                        }
-                      : l
-                  )
-                );
-              }
+                    return;
+                  }
+
+                  const bestEmail =
+                    enrichment.ownerEmail ||
+                    enrichment.email ||
+                    enrichment.emails[0] ||
+                    null;
+                  const updatedLead: BusinessLead = {
+                    ...lead,
+                    socialEnrichment: enrichment,
+                  };
+                  const stillMatchesTarget =
+                    (!runTargets.includes('no_email') &&
+                      !runTargets.includes('has_email')) ||
+                    matchesPreScanTargetCriteria(
+                      updatedLead,
+                      runTargets,
+                      runMatchMode
+                    );
+
+                  if (!stillMatchesTarget) {
+                    setLeads((prev) => prev.filter((l) => l.id !== lead.id));
+                    setSelectedLeadId((cur) => (cur === lead.id ? null : cur));
+                    setHotLeadBanner((cur) =>
+                      cur && cur.topLead.id === lead.id ? null : cur
+                    );
+                    return;
+                  }
+
+                  setLeads((prev) =>
+                    prev.map((l) =>
+                      l.id === lead.id ? { ...l, socialEnrichment: enrichment } : l
+                    )
+                  );
+                  if (bestEmail || enrichment.ownerName) {
+                    setNotesMap((prev) => ({
+                      ...prev,
+                      [lead.id]: {
+                        ...prev[lead.id],
+                        status: prev[lead.id]?.status ?? 'new',
+                        notes: prev[lead.id]?.notes ?? '',
+                        ownerName: enrichment.ownerName || prev[lead.id]?.ownerName,
+                        ownerEmail:
+                          enrichment.ownerEmail || prev[lead.id]?.ownerEmail,
+                        customEmail:
+                          prev[lead.id]?.customEmail || bestEmail || undefined,
+                        updatedAt: new Date().toISOString(),
+                      },
+                    }));
+                  }
+                })
+              );
             } finally {
-              if (searchRunSeqRef.current === runSeq) {
+              if (
+                searchRunSeqRef.current === runSeq &&
+                !socialEnrichmentQueue.getSnapshot().isActive
+              ) {
                 setIsEnrichingSocials(false);
               }
             }
           })();
         }
+        return preparedLeads;
       } catch (err) {
         if (isQuotaError(err)) {
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
@@ -805,6 +915,7 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               : 'Unable to retrieve business listings. Please adjust your query or filters.'
           );
         }
+        return [];
       } finally {
         setIsScanning(false);
       }
@@ -895,12 +1006,10 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       setHasScannedReddit(true);
 
       try {
-        const idToken = await user.getIdToken();
-        const res = await fetch('/api/social/scrape', {
+        const res = await authorizedFetch('/api/social/scrape', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
           },
           body: JSON.stringify({
             uid: user.uid,
@@ -934,8 +1043,25 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           return;
         }
 
-        setRedditPosts(Array.isArray(data.posts) ? data.posts : []);
+        const postsFound = Array.isArray(data.posts) ? data.posts : [];
+        setRedditPosts(postsFound);
         setRedditSourcesUsed(Array.isArray(data.sourcesUsed) ? data.sourcesUsed : []);
+
+        void logUserSearchEvent({
+          query:
+            params.query.trim() ||
+            (params.subreddits.length > 0
+              ? params.subreddits.slice(0, 3).join(', ')
+              : 'Social buyer-intent feed'),
+          location:
+            params.platforms.length > 0
+              ? params.platforms.join(', ')
+              : 'Social / Online',
+          searchType: 'social',
+          resultsCount: postsFound.length,
+          plan: account?.plan ?? 'free',
+          displayName: user?.displayName,
+        });
       } catch (err) {
         setRedditError(
           err instanceof Error
@@ -1073,6 +1199,8 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         businessName: lead.name,
         category: lead.category,
         address: lead.formattedAddress,
+        priority: 'high',
+        dedupeKey: lead.id,
       });
 
       const bestEmail =
@@ -1133,6 +1261,27 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
     ]
   );
 
+  const [customTagLibrary, setCustomTagLibrary] = useState<LeadTag[]>(() =>
+    loadCustomTagLibrary()
+  );
+
+  const availableTags = useMemo(
+    () => mergeAvailableTags(customTagLibrary, notesMap),
+    [customTagLibrary, notesMap]
+  );
+
+  const tagCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    activeSourceLeads.forEach((lead) => {
+      const tags = notesMap[lead.id]?.tags ?? [];
+      tags.forEach((tag) => {
+        const key = tag.label.trim().toLowerCase();
+        if (key) counts[key] = (counts[key] ?? 0) + 1;
+      });
+    });
+    return counts;
+  }, [activeSourceLeads, notesMap]);
+
   const crmStatusCounts = useMemo(() => {
     const counts: Record<'all' | LeadStatus, number> = {
       all: activeSourceLeads.length,
@@ -1154,7 +1303,11 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       ? applyAuditFilters(activeSourceLeads, auditFilters, notesMap)
       : applyAuditFilters(
           activeSourceLeads,
-          { ...DEFAULT_AUDIT_FILTERS, textFilter: auditFilters.textFilter },
+          {
+            ...DEFAULT_AUDIT_FILTERS,
+            textFilter: auditFilters.textFilter,
+            tagFilter: auditFilters.tagFilter,
+          },
           notesMap
         );
 
@@ -1416,6 +1569,94 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
     }));
   };
 
+  const handleToggleLeadTag = (leadId: string, tag: LeadTag) => {
+    const allLookup: Record<string, BusinessLead> = { ...savedLeadsMap };
+    leads.forEach((l) => {
+      allLookup[l.id] = l;
+    });
+    const targetLead = allLookup[leadId];
+    const now = new Date().toISOString();
+    const existing = notesMap[leadId] ?? {
+      status: 'new' as LeadStatus,
+      notes: '',
+      updatedAt: now,
+    };
+
+    const currentTags = existing.tags ?? [];
+    const targetKey = tag.label.trim().toLowerCase();
+    const hasTag = currentTags.some(
+      (t) => t.label.trim().toLowerCase() === targetKey
+    );
+
+    const nextTags = hasTag
+      ? currentTags.filter((t) => t.label.trim().toLowerCase() !== targetKey)
+      : [
+          ...currentTags,
+          {
+            id: tag.id || makeTagId(tag.label),
+            label: tag.label.trim().slice(0, 28),
+            color: tag.color,
+          },
+        ].slice(0, 10);
+
+    const nextTracker: LeadNotesState = {
+      ...existing,
+      tags: nextTags,
+      updatedAt: now,
+    };
+
+    setNotesMap((prev) => ({
+      ...prev,
+      [leadId]: nextTracker,
+    }));
+
+    if (user && targetLead && (nextTags.length > 0 || savedLeadsMap[leadId])) {
+      setSavedLeadsMap((sPrev) => ({ ...sPrev, [leadId]: targetLead }));
+      void persistLeadRecord(targetLead, nextTracker);
+    }
+
+    showShortcutNotice(
+      hasTag
+        ? `Removed tag "${tag.label}"`
+        : `Tagged ${targetLead?.name ?? 'lead'} as "${tag.label}"`
+    );
+  };
+
+  const handleCreateCustomTag = (leadId: string, tag: LeadTag) => {
+    const cleanedLabel = tag.label.trim().slice(0, 28);
+    if (!cleanedLabel) return;
+    const normalizedTag: LeadTag = {
+      id: tag.id || makeTagId(cleanedLabel),
+      label: cleanedLabel,
+      color: tag.color,
+    };
+
+    setCustomTagLibrary((prev) => {
+      const key = cleanedLabel.toLowerCase();
+      const filtered = prev.filter((t) => t.label.trim().toLowerCase() !== key);
+      const next = [...filtered, normalizedTag];
+      saveCustomTagLibrary(next);
+      return next;
+    });
+
+    const existingTags = notesMap[leadId]?.tags ?? [];
+    const alreadyOnLead = existingTags.some(
+      (t) => t.label.trim().toLowerCase() === cleanedLabel.toLowerCase()
+    );
+    if (!alreadyOnLead) {
+      handleToggleLeadTag(leadId, normalizedTag);
+    }
+  };
+
+  const handleQuickDownloadPdfAudit = (lead: BusinessLead) => {
+    generateAndDownloadBrandedAuditPdf({
+      lead,
+      agency: agencyProfile,
+      tracker: notesMap[lead.id],
+    });
+    showShortcutNotice(`Downloaded branded PDF audit for ${lead.name}`);
+  };
+
   const handleLogInteraction = (
     leadId: string,
     type: LeadInteractionType,
@@ -1585,60 +1826,111 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
     );
   }, [drawerLeadId, leads, savedLeadsMap]);
 
-  // Hydrate live Google Maps photos for saved/shortlisted leads when opened in drawer
+  // Hydrate & verify live Google Maps photos when opened in drawer (and clear stale "No Photos" badges)
   useEffect(() => {
-    if (!drawerLead || !placesLib) return;
-    if (drawerLead.previewPhotoUri || drawerLead.id.startsWith('multi_')) return;
+    if (!drawerLead) return;
+    if (
+      drawerLead.hasGmbProfile === false ||
+      drawerLead.id.startsWith('multi_') ||
+      drawerLead.id.startsWith('social_')
+    ) {
+      return;
+    }
+    if (drawerLead.previewPhotoUri && drawerLead.photosVerified) return;
 
     let cancelled = false;
     const hydratePhotos = async () => {
       try {
-        const place = new placesLib.Place({ id: drawerLead.id });
-        await place.fetchFields({ fields: ['photos'] });
-        if (cancelled) return;
-        const photos = place.photos ?? [];
-        if (photos.length === 0) return;
-
+        let count = 0;
         const uris: string[] = [];
-        for (const p of photos.slice(0, 5)) {
+        let attributions: { displayName: string; uri: string | null }[] = [];
+        let fetched = false;
+
+        if (placesLib?.Place) {
           try {
-            const u = p.getURI({ maxWidth: 640, maxHeight: 420 });
-            if (u) uris.push(u);
+            const place = new placesLib.Place({ id: drawerLead.id });
+            await place.fetchFields({ fields: ['photos'] });
+            if (cancelled) return;
+            const photos = place.photos ?? [];
+            count = photos.length;
+            fetched = true;
+            for (const p of photos.slice(0, 5)) {
+              try {
+                const u = p.getURI({ maxWidth: 640, maxHeight: 420 });
+                if (u) uris.push(u);
+              } catch {
+                // Ignore individual photo URI failure
+              }
+            }
+            if (photos[0]?.authorAttributions) {
+              attributions = photos[0].authorAttributions.map((attr) => ({
+                displayName: attr.displayName || 'Google Maps Contributor',
+                uri: attr.uri || null,
+              }));
+            }
           } catch {
-            // Ignore failed URI extraction
+            // Fall through to backend Place Details proxy
           }
         }
-        if (uris.length === 0) return;
 
-        const attributions = (photos[0].authorAttributions ?? []).map((attr) => ({
-          displayName: attr.displayName || 'Google Maps Contributor',
-          uri: attr.uri || null,
-        }));
+        if (!fetched || (count === 0 && !drawerLead.photosVerified)) {
+          try {
+            const detailRes = await fetch(
+              `/api/places/details?placeId=${encodeURIComponent(drawerLead.id)}&includePhotos=1`
+            );
+            if (detailRes.ok && !cancelled) {
+              const detailData = (await detailRes.json()) as {
+                photos?: {
+                  name?: string;
+                  authorAttributions?: { displayName?: string; uri?: string }[];
+                }[];
+              };
+              const apiPhotos = Array.isArray(detailData?.photos)
+                ? detailData.photos
+                : [];
+              if (apiPhotos.length > count || !fetched) {
+                count = apiPhotos.length;
+                fetched = true;
+                uris.length = 0;
+                for (const p of apiPhotos.slice(0, 5)) {
+                  if (p?.name) {
+                    uris.push(
+                      `/api/places/photo?name=${encodeURIComponent(p.name)}&maxWidthPx=640`
+                    );
+                  }
+                }
+                if (apiPhotos[0]?.authorAttributions) {
+                  attributions = apiPhotos[0].authorAttributions.map((attr) => ({
+                    displayName: attr.displayName || 'Google Maps Contributor',
+                    uri: attr.uri || null,
+                  }));
+                }
+              }
+            }
+          } catch {
+            // Ignore transient details proxy errors
+          }
+        }
+
+        if (!fetched || cancelled) return;
 
         setSavedLeadsMap((prev) =>
           prev[drawerLead.id]
             ? {
                 ...prev,
-                [drawerLead.id]: {
-                  ...prev[drawerLead.id],
-                  photosCount: Math.max(prev[drawerLead.id].photosCount, photos.length),
-                  previewPhotoUri: uris[0],
-                  photoUris: uris,
-                  previewPhotoAttributions: attributions,
-                },
+                [drawerLead.id]: recomputeLeadPhotosAudit(
+                  prev[drawerLead.id],
+                  count,
+                  uris,
+                  attributions
+                ),
               }
             : prev
         );
         setLeads((prev) =>
           prev.map((l) =>
             l.id === drawerLead.id
-              ? {
-                  ...l,
-                  photosCount: Math.max(l.photosCount, photos.length),
-                  previewPhotoUri: uris[0],
-                  photoUris: uris,
-                  previewPhotoAttributions: attributions,
-                }
+              ? recomputeLeadPhotosAudit(l, count, uris, attributions)
               : l
           )
         );
@@ -1651,7 +1943,14 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
     return () => {
       cancelled = true;
     };
-  }, [drawerLead?.id, drawerLead?.previewPhotoUri, placesLib, setSavedLeadsMap]);
+  }, [
+    drawerLead?.id,
+    drawerLead?.previewPhotoUri,
+    drawerLead?.photosVerified,
+    drawerLead?.hasGmbProfile,
+    placesLib,
+    setSavedLeadsMap,
+  ]);
 
   const breadcrumbTitle =
     activeView === 'discover'
@@ -1660,9 +1959,13 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         ? 'Social & Reddit Leads'
         : activeView === 'shortlist'
           ? 'Outreach Shortlist'
-          : activeView === 'conversions'
-            ? 'Conversion Report'
-            : 'Pitch Playbook';
+          : activeView === 'growth'
+            ? 'Follow-Ups & Search Radar'
+            : activeView === 'conversions'
+              ? 'Conversion Report'
+              : activeView === 'admin_insights'
+                ? 'Admin Search Insights'
+                : 'Pitch Playbook';
 
   const hasActiveAuditFilters = countActiveAuditFilters(auditFilters) > 0;
 
@@ -1682,8 +1985,15 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
   };
 
   const navigateWorkspaceView = (view: WorkspaceView) => {
+    if (view === 'admin_insights' && !isAdmin) return;
     setActiveView(view);
   };
+
+  useEffect(() => {
+    if (activeView === 'admin_insights' && !isAdmin) {
+      setActiveView('discover');
+    }
+  }, [activeView, isAdmin]);
 
   useEffect(() => {
     if (!showHomePage) {
@@ -1714,6 +2024,169 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       setShortcutNotice(null);
     }, 2400);
   }, []);
+
+  const handleEnrollSequence = useCallback(
+    (
+      lead: BusinessLead,
+      recipientEmail: string,
+      channel: 'email' | 'whatsapp',
+      ownerName?: string | null
+    ) => {
+      const existing = sequences.find((s) => s.leadId === lead.id);
+      if (existing) {
+        showShortcutNotice(
+          `${lead.name} is already in your 3-step follow-up queue`
+        );
+        return;
+      }
+      const nextSeq = buildThreeStepSequence(
+        lead,
+        agencyProfile,
+        recipientEmail,
+        channel,
+        ownerName
+      );
+      setSequences((prev) => [nextSeq, ...prev]);
+      showShortcutNotice(
+        `Enrolled ${lead.name} in 3-step follow-up sequence (Day 0 / 3 / 7)`
+      );
+    },
+    [agencyProfile, sequences, showShortcutNotice]
+  );
+
+  const handleStartMultiCityScan = useCallback(
+    async (query: string, areas: string[]) => {
+      if (areas.length === 0) return;
+      setActiveView('discover');
+      setCategoryQuery(query);
+      setMultiCityRunning(true);
+      const completedAreas: string[] = [];
+      const uniqueIds = new Set<string>();
+
+      try {
+        for (let i = 0; i < areas.length; i++) {
+          const area = areas[i];
+          setLocationText(area);
+          setMultiCityProgress({
+            current: i + 1,
+            total: areas.length,
+            activeArea: area,
+            totalDiscovered: uniqueIds.size,
+            completedAreas: [...completedAreas],
+          });
+          const batch = await runPlaceSearch({
+            query,
+            locationLabel: area,
+            append: i > 0,
+          });
+          batch.forEach((b) => uniqueIds.add(b.id));
+          completedAreas.push(area);
+          setMultiCityProgress({
+            current: i + 1,
+            total: areas.length,
+            activeArea: area,
+            totalDiscovered: uniqueIds.size,
+            completedAreas: [...completedAreas],
+          });
+          if (!user || (!hasUnlimitedPlan && freeSearchesRemaining <= 0)) {
+            break;
+          }
+        }
+        showShortcutNotice(
+          `Multi-City Sweep complete: ${uniqueIds.size} leads across ${completedAreas.length} zones`
+        );
+      } finally {
+        setMultiCityRunning(false);
+      }
+    },
+    [
+      freeSearchesRemaining,
+      hasUnlimitedPlan,
+      runPlaceSearch,
+      showShortcutNotice,
+      user,
+    ]
+  );
+
+  const handleSaveCurrentAlert = useCallback(() => {
+    const q = categoryQuery.trim() || 'local business';
+    const loc = locationText.trim() || 'Current Area';
+    const normalizedKeys = Array.from(
+      new Set(leads.map((l) => `${l.name.toLowerCase().trim()}|${l.id}`))
+    );
+    const alert: SavedSearchAlert = {
+      id: `radar_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label: `${q} in ${loc}`,
+      query: q,
+      locationLabel: loc,
+      radiusMeters: searchFilters.radiusMeters,
+      lat: selectedLocation?.lat ?? null,
+      lng: selectedLocation?.lng ?? null,
+      socialProfileSources: searchFilters.socialProfileSources ?? [],
+      onlySocialProfiles: Boolean(searchFilters.onlySocialProfiles),
+      knownLeadKeys: normalizedKeys,
+      lastCheckedAt: new Date().toISOString(),
+      lastNewCount: 0,
+      lastNewNames: [],
+      createdAt: new Date().toISOString(),
+    };
+    setSavedAlerts((prev) => [alert, ...prev]);
+    showShortcutNotice(`Saved Radar Alert: "${alert.label}"`);
+  }, [
+    categoryQuery,
+    leads,
+    locationText,
+    searchFilters.onlySocialProfiles,
+    searchFilters.radiusMeters,
+    searchFilters.socialProfileSources,
+    selectedLocation?.lat,
+    selectedLocation?.lng,
+    showShortcutNotice,
+  ]);
+
+  const handleCheckSavedAlert = useCallback(
+    async (alert: SavedSearchAlert) => {
+      setCheckingAlertId(alert.id);
+      try {
+        const discovered = await runPlaceSearch({
+          query: alert.query,
+          locationLabel: alert.locationLabel,
+          append: false,
+        });
+        const knownSet = new Set(alert.knownLeadKeys);
+        const newLeads = discovered.filter(
+          (l) => !knownSet.has(`${l.name.toLowerCase().trim()}|${l.id}`)
+        );
+        const updatedKeys = Array.from(
+          new Set([
+            ...alert.knownLeadKeys,
+            ...discovered.map((l) => `${l.name.toLowerCase().trim()}|${l.id}`),
+          ])
+        );
+        setSavedAlerts((prev) =>
+          prev.map((a) =>
+            a.id === alert.id
+              ? {
+                  ...a,
+                  knownLeadKeys: updatedKeys,
+                  lastCheckedAt: new Date().toISOString(),
+                  lastNewCount: newLeads.length,
+                  lastNewNames: newLeads.slice(0, 8).map((l) => l.name),
+                }
+              : a
+          )
+        );
+        showShortcutNotice(
+          newLeads.length > 0
+            ? `Radar found +${newLeads.length} new business${newLeads.length === 1 ? '' : 'es'} for "${alert.label}"!`
+            : `Radar checked "${alert.label}" — no new businesses since last scan.`
+        );
+      } finally {
+        setCheckingAlertId(null);
+      }
+    },
+    [runPlaceSearch, showShortcutNotice]
+  );
 
   useEffect(() => {
     return () => {
@@ -1756,6 +2229,16 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
           setSettingsModalOpen(false);
           return;
         }
+        if (multiCityModalOpen && !multiCityRunning) {
+          e.preventDefault();
+          setMultiCityModalOpen(false);
+          return;
+        }
+        if (emailVerifierModalOpen) {
+          e.preventDefault();
+          setEmailVerifierModalOpen(false);
+          return;
+        }
         if (drawerLeadId) {
           e.preventDefault();
           setDrawerLeadId(null);
@@ -1777,7 +2260,11 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
       if (showHomePage) return;
 
       const anyModalOpen =
-        authModalOpen || pricingModalOpen || settingsModalOpen;
+        authModalOpen ||
+        pricingModalOpen ||
+        settingsModalOpen ||
+        multiCityModalOpen ||
+        emailVerifierModalOpen;
 
       // Ctrl/Cmd + Enter triggers a business scan even while typing in fields
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -1990,6 +2477,30 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
 
           <button
             type="button"
+            onClick={() => navigateWorkspaceView('growth')}
+            className={`w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center justify-between transition-colors cursor-pointer ${
+              activeView === 'growth'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <Radar className="w-4 h-4" />
+              Follow-Ups &amp; Radar
+            </span>
+            {sequences.length + savedAlerts.length > 0 && (
+              <span
+                className={`text-xs font-mono tabular-nums ${
+                  activeView === 'growth' ? 'text-slate-300' : 'text-slate-400'
+                }`}
+              >
+                {sequences.length + savedAlerts.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => navigateWorkspaceView('conversions')}
             className={`w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center justify-between transition-colors cursor-pointer ${
               activeView === 'conversions'
@@ -2017,6 +2528,32 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               Pitch Playbook
             </span>
           </button>
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => navigateWorkspaceView('admin_insights')}
+              className={`w-full px-3 py-2 text-sm font-medium rounded-lg flex items-center justify-between transition-colors cursor-pointer ${
+                activeView === 'admin_insights'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100'
+              }`}
+            >
+              <span className="inline-flex items-center gap-2.5">
+                <Activity className="w-4 h-4" />
+                Search Insights
+              </span>
+              <span
+                className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${
+                  activeView === 'admin_insights'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-indigo-100 text-indigo-800'
+                }`}
+              >
+                Admin
+              </span>
+            </button>
+          )}
 
           <div className="pt-5 pb-1.5 px-3 text-xs font-medium text-slate-400">
             Quick Categories
@@ -2209,6 +2746,18 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                 type="button"
                 onClick={() => {
                   setMobileNavOpen(false);
+                  navigateWorkspaceView('growth');
+                }}
+                className="w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 flex items-center justify-between"
+              >
+                <span>
+                  Follow-Ups &amp; Radar ({sequences.length + savedAlerts.length})
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
                   navigateWorkspaceView('conversions');
                 }}
                 className="w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 flex items-center justify-between"
@@ -2225,6 +2774,21 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               >
                 <span>Pitch Playbook</span>
               </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    navigateWorkspaceView('admin_insights');
+                  }}
+                  className="w-full text-left px-3 py-2 text-sm font-semibold rounded-lg bg-indigo-50 text-indigo-800 hover:bg-indigo-100 flex items-center justify-between"
+                >
+                  <span>Search Insights</span>
+                  <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-indigo-200 text-indigo-900">
+                    Admin
+                  </span>
+                </button>
+              )}
             </div>
             <div className="pt-3 border-t border-slate-200 space-y-2">
               <button
@@ -2438,7 +3002,23 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               Email & WA APIs
             </button>
 
-            {activeView !== 'reddit' && (
+            {user && isAdmin && (
+              <button
+                type="button"
+                onClick={() => navigateWorkspaceView('admin_insights')}
+                title="Admin Search Insights (only visible to admin)"
+                className={`hidden md:inline-flex px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer items-center gap-1.5 ${
+                  activeView === 'admin_insights'
+                    ? 'bg-indigo-600 border-indigo-600 text-white'
+                    : 'bg-indigo-50 border-indigo-200 text-indigo-800 hover:bg-indigo-100'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5 shrink-0" />
+                <span>Insights</span>
+              </button>
+            )}
+
+            {activeView !== 'reddit' && activeView !== 'admin_insights' && (
               <button
                 type="button"
                 onClick={handleExportCsv}
@@ -2502,6 +3082,33 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               onOpenSettings={() => openAgencyModal('email')}
               onGoToDiscover={() => setActiveView('discover')}
             />
+          ) : activeView === 'growth' ? (
+            <GrowthSuiteView
+              agency={agencyProfile}
+              sequences={sequences}
+              savedAlerts={savedAlerts}
+              notesMap={notesMap}
+              checkingAlertId={checkingAlertId}
+              currentQuery={categoryQuery}
+              currentLocation={locationText}
+              onUpdateSequence={(seqId, updater) =>
+                setSequences((prev) =>
+                  prev.map((s) => (s.id === seqId ? updater(s) : s))
+                )
+              }
+              onDeleteSequence={(seqId) =>
+                setSequences((prev) => prev.filter((s) => s.id !== seqId))
+              }
+              onLogSequenceOutreach={(leadId, ch, summary) =>
+                handleLogInteraction(leadId, ch, summary, true)
+              }
+              onSaveCurrentAlert={handleSaveCurrentAlert}
+              onCheckAlert={handleCheckSavedAlert}
+              onDeleteAlert={(alertId) =>
+                setSavedAlerts((prev) => prev.filter((a) => a.id !== alertId))
+              }
+              onGoToDiscover={() => setActiveView('discover')}
+            />
           ) : activeView === 'conversions' ? (
             <ConversionReportView
               leads={allTrackedLeads}
@@ -2511,6 +3118,8 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
               onOpenDrawer={openLeadDrawer}
               onGoToDiscover={() => setActiveView('discover')}
             />
+          ) : activeView === 'admin_insights' && isAdmin ? (
+            <AdminInsightsView isAdmin={isAdmin} adminEmail={user?.email} />
           ) : (
             <>
               <SearchFilterBar
@@ -2526,6 +3135,8 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                 filteredLeadsCount={filteredLeads.length}
                 sortField={sortField}
                 crmStatusCounts={crmStatusCounts}
+                availableTags={availableTags}
+                tagCounts={tagCounts}
                 onChangeCategory={(q, type) => {
                   setCategoryQuery(q);
                   setSelectedIncludedType(type);
@@ -2590,6 +3201,25 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                 </div>
               )}
 
+              <EnrichmentQueueBar
+                onStopQueue={() => {
+                  setIsEnrichingSocials(false);
+                  setLeads((prev) =>
+                    prev.map((l) =>
+                      l.socialEnrichment?.status === 'loading'
+                        ? {
+                            ...l,
+                            socialEnrichment: {
+                              ...l.socialEnrichment,
+                              status: 'idle',
+                            },
+                          }
+                        : l
+                    )
+                  );
+                }}
+              />
+
               {hasDiscoveryAccess && hotLeadBanner && (
                 <div className="bg-orange-50 border border-orange-200 text-orange-950 px-4 py-3 rounded-xl text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
@@ -2632,6 +3262,41 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                   {noGmbNotice}
                 </div>
               )}
+
+              {/* Agency Growth Power Bar: Multi-City Sweep, Bulk MX Email Verifier & Radar */}
+              <div className="bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-slate-600 flex items-center gap-2">
+                  <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  <span>Agency Growth Tools:</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMultiCityModalOpen(true)}
+                    className="px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    Multi-City Grid Scan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEmailVerifierModalOpen(true)}
+                    disabled={activeSourceLeads.length === 0}
+                    className="px-3 py-1.5 text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg hover:bg-emerald-100 disabled:opacity-45 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <MailCheck className="w-3.5 h-3.5" />
+                    Verify Lead Emails (MX)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveCurrentAlert}
+                    className="px-3 py-1.5 text-xs font-semibold bg-blue-50 text-blue-800 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Radar className="w-3.5 h-3.5" />
+                    Save Radar Alert
+                  </button>
+                </div>
+              </div>
 
               {/* Live Audit Summary Strip */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 border border-slate-200 rounded-xl overflow-hidden">
@@ -2825,6 +3490,12 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
                     hasUnlimitedPlan={hasUnlimitedPlan}
                     canUseFilters={canUseFilters}
                     canShowDiscoveryFeatures={hasDiscoveryAccess}
+                    agencyName={agencyProfile.agencyName}
+                    activeTagFilter={auditFilters.tagFilter}
+                    onFilterByTag={(tagLabel) =>
+                      setAuditFilters((prev) => ({ ...prev, tagFilter: tagLabel }))
+                    }
+                    onDownloadPdfAudit={handleQuickDownloadPdfAudit}
                     onRequireUpgrade={requirePaidPlan}
                   />
                 </div>
@@ -2904,6 +3575,11 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         tracker={drawerLead ? notesMap[drawerLead.id] : undefined}
         hasUnlimitedPlan={hasUnlimitedPlan}
         canShowDiscoveryFeatures={hasDiscoveryAccess}
+        isEnrolledInSequence={
+          drawerLead
+            ? sequences.some((s) => s.leadId === drawerLead.id)
+            : false
+        }
         onRequireUpgrade={requirePaidPlan}
         onClose={() => setDrawerLeadId(null)}
         onUpdateTracker={handleUpdateTracker}
@@ -2911,6 +3587,28 @@ const LeadAtlasWorkspace: React.FC<{ hasApiKey: boolean }> = ({ hasApiKey }) => 
         onMarkConverted={handleMarkConverted}
         onOpenAgencySettings={(tab) => openAgencyModal(tab ?? 'identity')}
         onScanLeadSocials={handleScanLeadSocials}
+        onEnrollSequence={handleEnrollSequence}
+        availableTags={availableTags}
+        onToggleLeadTag={handleToggleLeadTag}
+        onCreateCustomTag={handleCreateCustomTag}
+      />
+
+      {/* Multi-City / Pincode Bulk Grid Scanner Modal */}
+      <MultiCityScannerModal
+        isOpen={multiCityModalOpen}
+        defaultQuery={categoryQuery}
+        isRunning={multiCityRunning}
+        progress={multiCityProgress}
+        onStartScan={handleStartMultiCityScan}
+        onClose={() => setMultiCityModalOpen(false)}
+      />
+
+      {/* Bulk Email MX Verifier Modal */}
+      <BulkEmailVerifierModal
+        isOpen={emailVerifierModalOpen}
+        leads={activeSourceLeads}
+        notesMap={notesMap}
+        onClose={() => setEmailVerifierModalOpen(false)}
       />
 
       {/* First-time Agency & Sender Profile Onboarding Modal */}
